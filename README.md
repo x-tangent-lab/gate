@@ -8,7 +8,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, an address, or every host, each with one port or with every port.
 - Look names up on its own side, so the client needs no name service.
 - Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
-- Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks.
+- Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks, or until neither has sent anything for as long as the caller allows.
 - Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
 - Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that is not `CONNECT`, and 400 for a request it cannot read or that does not come in time.
 - Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
@@ -39,6 +39,7 @@ The crate is a library, and a command that does the same from a file. `relay ser
   - `request_limit`: how long a client may take to send its request. Without this key it is `"10s"`.
   - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
   - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
+  - `idle_limit`: how long a connection that was let through may be quiet, both ways together, before it ends. Without this key, it may be quiet for as long as it likes.
 
 A key that is none of these is an error, and nothing is served.
 
@@ -133,6 +134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     let _relay = relay::serve(listener, proxy, |_report| {})?;
 
@@ -209,6 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     let _relay = relay::serve(listener, proxy, |_report| {})?;
 
@@ -292,6 +295,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     // The relay calls this from its own threads, so the reports are sent to
     // this one.
@@ -388,6 +392,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -468,6 +473,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -560,6 +566,7 @@ fn serve(allow: Vec<Destination>) -> Result<(SocketAddr, Relay), Box<dyn Error>>
         request_limit: Duration::from_secs(10),
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
+        idle_limit: None,
     };
     Ok((address, relay::serve(listener, proxy, |_report| {})?))
 }

@@ -86,6 +86,11 @@ pub struct Proxy {
     /// while that many are open waits until one of them has ended.
     #[cfg_attr(feature = "serde", serde(default = "read::sixty_four"))]
     pub max_connections: usize,
+    /// How long a connection that was let through may be quiet, both ways
+    /// together, before it ends. `None` lets it be quiet for as long as it
+    /// likes.
+    #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
+    pub idle_limit: Option<Duration>,
 }
 
 /// Something that happened to one connection.
@@ -202,6 +207,7 @@ pub fn serve(
         request_limit,
         connect_limit,
         max_connections,
+        idle_limit,
     } = proxy;
     let allow = Arc::new(RwLock::new(allow));
     let list = Arc::clone(&allow);
@@ -214,10 +220,11 @@ pub fn serve(
             request_limit,
             connect_limit,
             max_connections,
+            idle_limit,
         };
         carry(&proxy, &report, connection);
     };
-    let serving = tcp::serve(listener, max_connections, each)?;
+    let serving = tcp::serve(listener, max_connections, idle_limit, each)?;
     Ok(Relay {
         allow,
         _serving: serving,

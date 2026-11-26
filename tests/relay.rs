@@ -93,6 +93,7 @@ fn proxy(allow: &[(&str, u16)]) -> Proxy {
         request_limit: PATIENCE,
         connect_limit: PATIENCE,
         max_connections: 64,
+        idle_limit: None,
     }
 }
 
@@ -252,6 +253,35 @@ fn a_new_list_judges_what_is_asked_after_it_and_ends_nothing() {
         client.write_all(b"ping").unwrap();
         assert_eq!(read_as_many(client, "PING"), "PING");
     }
+}
+
+/// A connection that was let through ends once it has been quiet for as
+/// long as the proxy allows, and what it carried is reported.
+#[test]
+fn a_connection_that_is_quiet_for_too_long_ends() {
+    // A destination that keeps its connection open, and says nothing.
+    let (port, _held) = destination(|connection| connection);
+    let quiet = Proxy {
+        idle_limit: Some(Duration::from_millis(300)),
+        ..proxy(&[("127.0.0.1", port)])
+    };
+    let case = Case::start(LOOPBACK, quiet);
+    let client = case.open(port);
+    assert!(matches!(case.report().event, Event::Allowed));
+    let started = Instant::now();
+    let ended = case.report().event;
+    assert!(
+        matches!(
+            ended,
+            Event::Ended {
+                sent: 0,
+                received: 0
+            }
+        ),
+        "{ended:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(read_all(&client), "");
 }
 
 #[test]
