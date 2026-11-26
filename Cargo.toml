@@ -29,8 +29,8 @@ required-features = ["command"]
 [dependencies]
 described = { path = "../described", optional = true }
 port-forward = { path = "../port-forward", default-features = false }
-humantime-serde = { version = "1.1.1", optional = true }
-serde = { version = "1.0.229", features = ["derive"], optional = true }
+humantime-serde = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 test-support = { path = "../test-support" }
