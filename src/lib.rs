@@ -10,6 +10,7 @@ mod text;
 use std::fmt;
 use std::io;
 use std::net::TcpListener;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use port_forward::Serving;
@@ -171,8 +172,19 @@ impl fmt::Display for Refusal {
 /// is still being opened ends within the [`Proxy::connect_limit`].
 #[derive(Debug)]
 pub struct Relay {
+    /// The list that a connection is judged by when it asks.
+    allow: Arc<RwLock<Vec<Destination>>>,
     /// The serving of the socket, which stops when this is dropped.
     _serving: Serving,
+}
+
+impl Relay {
+    /// Replaces the list. A connection that asks from now on is judged by
+    /// the new one. A connection that was let through goes on, whatever the
+    /// new list says of its destination.
+    pub fn allow(&self, allow: Vec<Destination>) {
+        *self.allow.write().unwrap_or_else(PoisonError::into_inner) = allow;
+    }
 }
 
 /// Serves `listener` as `proxy`, on threads of its own, and tells `report`
@@ -185,10 +197,31 @@ pub fn serve(
     proxy: Proxy,
     report: impl Fn(Report) + Send + Sync + 'static,
 ) -> io::Result<Relay> {
-    let max_connections = proxy.max_connections;
-    let each = move |connection: Connection<'_>| carry(&proxy, &report, connection);
+    let Proxy {
+        allow,
+        request_limit,
+        connect_limit,
+        max_connections,
+    } = proxy;
+    let allow = Arc::new(RwLock::new(allow));
+    let list = Arc::clone(&allow);
+    let each = move |connection: Connection<'_>| {
+        // The list as it is when the connection comes. It is copied, so
+        // that it can be replaced while this connection is being opened.
+        let allow = list.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let proxy = Proxy {
+            allow,
+            request_limit,
+            connect_limit,
+            max_connections,
+        };
+        carry(&proxy, &report, connection);
+    };
     let serving = tcp::serve(listener, max_connections, each)?;
-    Ok(Relay { _serving: serving })
+    Ok(Relay {
+        allow,
+        _serving: serving,
+    })
 }
 
 /// Serves one connection from its request to its end.

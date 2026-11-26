@@ -230,6 +230,30 @@ fn the_entry_for_everything_does_not_stand_for_this_machine() {
     assert!(was_reached(&destination));
 }
 
+/// The list can be replaced while the relay serves. What is asked for
+/// afterwards is judged by the new list: what it added is let through, and
+/// what it took away is refused. A connection that was let through before
+/// goes on, and carries what is sent after the change.
+#[test]
+fn a_new_list_judges_what_is_asked_after_it_and_ends_nothing() {
+    let (first, _) = destination(shout);
+    let (second, _) = destination(shout);
+    let case = Case::new(&[("127.0.0.1", first)]);
+    let mut before = case.open(first);
+    assert_eq!(case.ask("127.0.0.1", second).1, 403);
+
+    case.relay.allow(vec![Destination {
+        host: "127.0.0.1".into(),
+        port: second,
+    }]);
+    assert_eq!(case.ask("127.0.0.1", first).1, 403);
+    let mut after = case.open(second);
+    for client in [&mut before, &mut after] {
+        client.write_all(b"ping").unwrap();
+        assert_eq!(read_as_many(client, "PING"), "PING");
+    }
+}
+
 #[test]
 fn refuses_a_request_that_does_not_end() {
     let case = Case::new(&[]);

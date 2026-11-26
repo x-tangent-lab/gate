@@ -99,3 +99,43 @@ fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         assert!(complaint.contains(said), "{name}: {complaint}");
     }
 }
+
+/// The command takes the list of its file again when the file changes, and
+/// says so. A file that has become wrong changes nothing: the command goes
+/// on with the list it had.
+#[test]
+fn it_takes_the_list_of_its_file_again_when_the_file_changes() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let destination = server.local_addr().unwrap();
+    thread::spawn(move || {
+        for connection in server.incoming() {
+            let _ = connection.unwrap().write_all(b"hello");
+        }
+    });
+    let text = |list: &str| format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [{list}]\n");
+    let relay = start("changes", &text(""));
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-changes.toml");
+
+    let line = || relay.line().expect("a line");
+    let listening = line();
+    let proxy: SocketAddr = listening
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request = format!("CONNECT {destination} HTTP/1.1\r\n\r\n");
+    assert!(ask(proxy, &request).starts_with("HTTP/1.1 403 "));
+    assert_eq!(line(), format!("1 refused {destination} not listed"));
+
+    fs::write(&file, text(&format!("\"{destination}\""))).unwrap();
+    assert_eq!(line(), "list read again");
+    assert!(ask(proxy, &request).starts_with("HTTP/1.1 200 "));
+    assert_eq!(line(), format!("2 allowed {destination}"));
+    assert_eq!(line(), format!("2 ended {destination} sent 0 received 5"));
+
+    // Long enough for the command to have looked at the file again.
+    fs::write(&file, text("\"not a destination\"")).unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(ask(proxy, &request).starts_with("HTTP/1.1 200 "));
+    assert_eq!(line(), format!("3 allowed {destination}"));
+}

@@ -12,6 +12,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
 - Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that is not `CONNECT`, and 400 for a request it cannot read or that does not come in time.
 - Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
+- Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
 
 It is built on the `port-forward` crate, which serves the socket and copies the bytes. The relay adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
@@ -53,6 +54,7 @@ A key that is none of these is an error, and nothing is served.
   3 refused - unreadable request
   ```
 
+- Takes the list of the file again when the file changes, within a second or so, and prints `list read again`. No connection ends for that. The other keys are those of its start. A file that has become wrong changes nothing: the command says what is wrong on its error output and goes on with the list it had.
 - Ends every connection when it is killed.
 - Ends with 1 when it cannot serve what the file says.
 
@@ -404,6 +406,80 @@ fn main() -> Result<(), Box<dyn Error>> {
     let report = asked.recv()?;
     assert!(matches!(report.event, Event::Allowed));
     assert_eq!(report.destination.unwrap().to_string(), format!("127.0.0.1:{port}"));
+    Ok(())
+}
+```
+
+</details>
+
+### Change the list while it serves
+
+```toml
+# changing.toml
+listen = "127.0.0.1:3136"
+
+[proxy]
+allow = []
+```
+
+The web server is refused at first. Then the file is given a list that holds it, and the same request is let through, by the same relay.
+
+```console
+$ python3 -m http.server --bind 127.0.0.1 8745 > /dev/null 2>&1 & server=$!
+$ until curl -sf -o /dev/null http://127.0.0.1:8745/; do sleep 0.1; done
+$ relay serve changing.toml > changing.txt & relay=$!
+$ until grep -q listening changing.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3136 http://127.0.0.1:8745/
+403
+$ sed -i 's/allow = \[\]/allow = ["127.0.0.1:8745"]/' changing.toml
+$ until grep -q "list read again" changing.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3136 http://127.0.0.1:8745/
+200
+$ kill $server $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+use relay::{Destination, Proxy};
+
+/// Asks the proxy for a destination, and returns the status of its answer.
+fn ask(proxy: SocketAddr, port: u16) -> Result<String, Box<dyn Error>> {
+    let mut client = TcpStream::connect(proxy)?;
+    write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n")?;
+    let mut answer = [0; 12];
+    client.read_exact(&mut answer)?;
+    Ok(String::from_utf8(answer[9..].to_vec())?)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server of this machine.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+
+    let proxy = Proxy {
+        allow: Vec::new(),
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let relay = relay::serve(listener, proxy, |_| {})?;
+    assert_eq!(ask(address, port)?, "403");
+
+    // The same relay, with a list that holds the server.
+    relay.allow(vec![Destination {
+        host: "127.0.0.1".into(),
+        port,
+    }]);
+    assert_eq!(ask(address, port)?, "200");
     Ok(())
 }
 ```
