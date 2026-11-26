@@ -33,5 +33,4 @@ humantime-serde = { version = "1.1.1", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 
 [dev-dependencies]
-readme = { path = "../../tools/readme" }
-trial = { path = "../../tools/trial" }
+test-support = { path = "../test-support" }

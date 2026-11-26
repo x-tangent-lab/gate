@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use test_support::readme;
+
 #[test]
 fn the_commands_of_the_readme_print_what_it_shows() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readme");
