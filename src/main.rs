@@ -22,7 +22,7 @@ struct Serve {
 }
 
 fn main() -> ExitCode {
-    let failure = match described::file("relay", "serve", env::args_os().skip(1)) {
+    let failure = match cli_support::file("relay", "serve", env::args_os().skip(1)) {
         Ok(file) => serve(&file).to_string(),
         Err(usage) => usage,
     };
@@ -44,7 +44,7 @@ fn serve(file: &Path) -> Box<dyn Error> {
 
 /// Starts to serve what a file describes, and says where it listens.
 fn start(file: &Path) -> Result<relay::Relay, Box<dyn Error>> {
-    let Serve { listen, proxy } = described::read(file)?;
+    let Serve { listen, proxy } = cli_support::read(file)?;
     let listener = TcpListener::bind(listen).map_err(|error| format!("{listen}: {error}"))?;
     say(&format!("listening on {}", listener.local_addr()?));
     Ok(relay::serve(listener, proxy, |report| {

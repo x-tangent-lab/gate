@@ -10,7 +10,7 @@ default = ["command"]
 # A proxy and its list can be read from data.
 serde = ["dep:humantime-serde", "dep:serde"]
 # The `relay` command, which serves what a TOML file describes.
-command = ["serde", "dep:described"]
+command = ["serde", "dep:cli-support"]
 
 [[bin]]
 name = "relay"
@@ -27,7 +27,7 @@ name = "readme"
 required-features = ["command"]
 
 [dependencies]
-described = { path = "../described", optional = true }
+cli-support = { path = "../cli-support", optional = true }
 port-forward = { path = "../port-forward", default-features = false }
 humantime-serde = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
