@@ -1,0 +1,37 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Connect each connection accepted on a socket to its destination, or refuse it."
+
+[features]
+default = ["command"]
+# A proxy and its list can be read from data.
+serde = ["dep:humantime-serde", "dep:serde"]
+# The `relay` command, which serves what a TOML file describes.
+command = ["serde", "dep:described"]
+
+[[bin]]
+name = "relay"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "command"
+required-features = ["command"]
+
+[[test]]
+name = "readme"
+required-features = ["command"]
+
+[dependencies]
+described = { path = "../described", optional = true }
+forward = { path = "../forward", default-features = false }
+humantime-serde = { version = "1.1.1", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+[dev-dependencies]
+readme = { path = "../../tools/readme" }
+trial = { path = "../../tools/trial" }

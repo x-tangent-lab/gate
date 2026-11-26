@@ -1,0 +1,141 @@
+//! A destination as text: a host, a colon and a port, as in
+//! `example.com:443`. An IPv6 address is written between brackets, as in
+//! `[2001:db8::7]:443`.
+
+use std::fmt;
+use std::net::Ipv6Addr;
+use std::str::FromStr;
+
+use crate::Destination;
+
+/// The host of a destination, as a text gives it.
+pub(crate) enum Host<'a> {
+    /// An IPv6 address, which was between brackets.
+    Address(Ipv6Addr),
+    /// Anything else, as it is written.
+    Written(&'a str),
+}
+
+/// Splits a text into a host and a port from 1 to 65535, or `None` when it
+/// is not made of the two.
+pub(crate) fn host_and_port(text: &str) -> Option<(Host<'_>, u16)> {
+    let (host, port) = text.rsplit_once(':')?;
+    let port = Some(port)
+        .filter(|port| port.bytes().all(|digit| digit.is_ascii_digit()))
+        .and_then(|port| port.parse().ok())
+        .filter(|port| *port != 0)?;
+    let between = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
+    let host = match between {
+        Some(address) => Host::Address(address.parse().ok()?),
+        None => Host::Written(host),
+    };
+    Some((host, port))
+}
+
+/// A text that is not a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotADestination(String);
+
+impl fmt::Display for NotADestination {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = &self.0;
+        write!(
+            formatter,
+            "`{text}` is not a host, a colon and a port from 1 to 65535"
+        )
+    }
+}
+
+impl std::error::Error for NotADestination {}
+
+/// Reads an entry of a list, such as `example.com:443`, `*.example.com:443`
+/// or `[2001:db8::7]:443`. The host is kept as it is written.
+impl FromStr for Destination {
+    type Err = NotADestination;
+
+    fn from_str(text: &str) -> Result<Destination, NotADestination> {
+        let host = match host_and_port(text) {
+            Some((Host::Address(address), port)) => Some((address.to_string(), port)),
+            // A colon in a host is that of an address without its brackets.
+            Some((Host::Written(host), port)) if !host.is_empty() && !host.contains(':') => {
+                Some((host.to_owned(), port))
+            }
+            _ => None,
+        };
+        let (host, port) = host.ok_or_else(|| NotADestination(text.to_owned()))?;
+        Ok(Destination { host, port })
+    }
+}
+
+impl TryFrom<String> for Destination {
+    type Error = NotADestination;
+
+    fn try_from(text: String) -> Result<Destination, NotADestination> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for Destination {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Destination { host, port } = self;
+        if host.contains(':') {
+            write!(formatter, "[{host}]:{port}")
+        } else {
+            write!(formatter, "{host}:{port}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A destination written as text reads back as itself, whatever its
+    /// host is: a name, every name under a name, or an address.
+    #[test]
+    fn a_destination_reads_back_from_its_text() {
+        let hosts = [
+            "example.com",
+            "*.example.com",
+            "192.0.2.7",
+            "2001:db8::7",
+            "::1",
+        ];
+        for host in hosts {
+            for port in [1, 443, 65535] {
+                let destination = Destination {
+                    host: host.into(),
+                    port,
+                };
+                let text = destination.to_string();
+                assert_eq!(text.parse(), Ok(destination), "{text}");
+            }
+        }
+        // An address is kept in its usual form.
+        let written: Destination = "[2001:DB8:0:0::7]:443".parse().unwrap();
+        assert_eq!(written.host, "2001:db8::7");
+    }
+
+    #[test]
+    fn a_text_that_lacks_a_host_or_a_port_is_not_a_destination() {
+        let texts = [
+            "",
+            "example.com",
+            "example.com:",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:+443",
+            "example.com:https",
+            ":443",
+            "2001:db8::7:443",
+            "[2001:db8::7]",
+            "[example.com]:443",
+            "[::1:443",
+        ];
+        for text in texts {
+            assert!(text.parse::<Destination>().is_err(), "{text}");
+        }
+    }
+}

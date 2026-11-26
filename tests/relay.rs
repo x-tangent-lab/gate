@@ -1,0 +1,312 @@
+//! Each test serves a real listening socket on the loopback as a proxy, and
+//! talks to it as a client would. The destinations are servers on the
+//! loopback too, so no test needs the internet.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use relay::{Destination, Event, Proxy, Refusal, Relay, Report};
+
+/// Longer than anything here takes, so that a failure is not a hang.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The address that the proxies and the destinations of the tests use.
+const LOOPBACK: &str = "127.0.0.1";
+
+/// A proxy on a free port of the loopback, and what it reports.
+struct Case {
+    address: SocketAddr,
+    /// Behind a lock, so that the clients of one test can share the case.
+    reports: Mutex<Receiver<Report>>,
+    relay: Relay,
+}
+
+impl Case {
+    fn new(allow: &[(&str, u16)]) -> Self {
+        Self::start(LOOPBACK, proxy(allow))
+    }
+
+    /// Serves a free port of this address.
+    fn start(address: &str, proxy: Proxy) -> Self {
+        let listener = TcpListener::bind((address, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, reports) = mpsc::channel();
+        let report = move |report| {
+            let _ = sender.send(report);
+        };
+        let relay = relay::serve(listener, proxy, report).unwrap();
+        Self {
+            address,
+            reports: Mutex::new(reports),
+            relay,
+        }
+    }
+
+    /// Connects as a client and sends `request`. Returns the connection and
+    /// the status of the answer.
+    fn request(&self, request: &str) -> (TcpStream, u16) {
+        let mut client = self.connect();
+        client.write_all(request.as_bytes()).unwrap();
+        let status = status(&mut client);
+        (client, status)
+    }
+
+    /// Connects as a client that does not wait forever for an answer.
+    fn connect(&self) -> TcpStream {
+        let client = TcpStream::connect(self.address).unwrap();
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        client
+    }
+
+    /// Asks for a destination as a client does.
+    fn ask(&self, host: &str, port: u16) -> (TcpStream, u16) {
+        self.request(&format!(
+            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+        ))
+    }
+
+    /// Opens a connection through to a destination on the loopback.
+    fn open(&self, port: u16) -> TcpStream {
+        let (client, status) = self.ask("127.0.0.1", port);
+        assert_eq!(status, 200);
+        client
+    }
+
+    fn report(&self) -> Report {
+        let reports = self.reports.lock().unwrap();
+        reports.recv_timeout(PATIENCE).unwrap()
+    }
+}
+
+/// A proxy with this list, and limits that no test reaches by accident.
+fn proxy(allow: &[(&str, u16)]) -> Proxy {
+    let entry = |(host, port): &(&str, u16)| Destination {
+        host: (*host).into(),
+        port: *port,
+    };
+    Proxy {
+        allow: allow.iter().map(entry).collect(),
+        request_limit: PATIENCE,
+        connect_limit: PATIENCE,
+        max_connections: 64,
+    }
+}
+
+/// Reads an answer up to its empty line, and no further. Returns its status.
+fn status(client: &mut TcpStream) -> u16 {
+    let mut answer = Vec::new();
+    let mut byte = [0u8];
+    while !answer.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).unwrap();
+        answer.push(byte[0]);
+    }
+    let answer = String::from_utf8(answer).unwrap();
+    answer.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// A server on a free port of the loopback, which serves its first
+/// connection with `serve`. Returns its port and what `serve` will return.
+fn destination<T: Send + 'static>(
+    serve: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (u16, Receiver<T>) {
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, outcome) = mpsc::channel();
+    thread::spawn(move || {
+        let (connection, _) = listener.accept().unwrap();
+        let _ = sender.send(serve(connection));
+    });
+    (port, outcome)
+}
+
+/// A server on a free port of the loopback that nobody serves, and its port.
+/// Whether a connection reached it can be asked with [`was_reached`].
+fn idle_destination() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    (listener, port)
+}
+
+fn was_reached(destination: &TcpListener) -> bool {
+    match destination.accept() {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Sends back in upper case whatever arrives, until the other side has
+/// finished sending.
+fn shout(mut connection: TcpStream) {
+    let mut buffer = [0u8; 64];
+    loop {
+        let count = connection.read(&mut buffer).unwrap();
+        if count == 0 {
+            return;
+        }
+        connection
+            .write_all(&buffer[..count].to_ascii_uppercase())
+            .unwrap();
+    }
+}
+
+/// Reads until the other side has finished sending.
+fn read_all(mut connection: &TcpStream) -> String {
+    let mut all = String::new();
+    connection.read_to_string(&mut all).unwrap();
+    all
+}
+
+/// Reads exactly as many bytes as `expected` has.
+fn read_as_many(mut connection: &TcpStream, expected: &str) -> String {
+    let mut bytes = vec![0u8; expected.len()];
+    connection.read_exact(&mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn refuses_a_destination_that_is_not_listed() {
+    let (listed, listed_port) = idle_destination();
+    let (other, other_port) = idle_destination();
+    let case = Case::new(&[("127.0.0.1", listed_port)]);
+    let (client, status) = case.ask("127.0.0.1", other_port);
+    assert_eq!(status, 403);
+    // The connection is closed, and nothing was connected to.
+    assert_eq!(read_all(&client), "");
+    assert!(!was_reached(&other));
+    assert!(!was_reached(&listed));
+    let report = case.report();
+    let asked = Destination {
+        host: "127.0.0.1".into(),
+        port: other_port,
+    };
+    assert_eq!(report.destination, Some(asked));
+    assert!(matches!(report.event, Event::Refused(Refusal::NotListed)));
+}
+
+#[test]
+fn refuses_a_listed_name_that_leads_to_this_machine_when_its_address_is_not_listed() {
+    let (destination, port) = idle_destination();
+    let case = Case::new(&[("localhost", port)]);
+    let (_client, status) = case.ask("localhost", port);
+    assert_eq!(status, 403);
+    assert!(!was_reached(&destination));
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Local)
+    ));
+}
+
+#[test]
+fn refuses_a_request_that_does_not_end() {
+    let case = Case::new(&[]);
+    let (_client, status) = case.request(&"a".repeat(8193));
+    assert_eq!(status, 400);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Unreadable)
+    ));
+}
+
+#[test]
+fn the_time_limit_is_for_the_whole_request() {
+    let slow = Proxy {
+        request_limit: Duration::from_millis(200),
+        ..proxy(&[])
+    };
+    let case = Case::start(LOOPBACK, slow);
+    let mut client = case.connect();
+    let mut slow = client.try_clone().unwrap();
+    // One byte every 50 ms for 3 s: each byte comes in time, the request
+    // does not.
+    thread::spawn(move || {
+        for _ in 0..60 {
+            let _ = slow.write_all(b"C");
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let started = Instant::now();
+    assert_eq!(status(&mut client), 400);
+    assert!(started.elapsed() < Duration::from_millis(1500));
+}
+
+#[test]
+fn what_the_client_sends_right_after_its_request_reaches_the_destination() {
+    let (port, _) = destination(shout);
+    let case = Case::new(&[("127.0.0.1", port)]);
+    // The request and the first bytes for the destination, in one piece.
+    let (client, status) = case.request(&format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\nping"));
+    assert_eq!(status, 200);
+    assert_eq!(read_as_many(&client, "PING"), "PING");
+}
+
+#[test]
+fn reports_what_each_connection_asked_for_and_carried() {
+    let (port, _) = destination(shout);
+    let case = Case::new(&[("127.0.0.1", port)]);
+    let asked = Some(Destination {
+        host: "127.0.0.1".into(),
+        port,
+    });
+
+    let (_refused, _) = case.ask("127.0.0.1", 1);
+    let report = case.report();
+    assert_eq!(report.connection, 1);
+    assert!(matches!(report.event, Event::Refused(Refusal::NotListed)));
+
+    let mut client = case.open(port);
+    let report = case.report();
+    assert_eq!((report.connection, &report.destination), (2, &asked));
+    assert!(matches!(report.event, Event::Allowed));
+
+    client.write_all(b"ping!").unwrap();
+    assert_eq!(read_as_many(&client, "PING!"), "PING!");
+    client.write_all(b"ping").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&client), "PING");
+    let report = case.report();
+    assert_eq!((report.connection, &report.destination), (2, &asked));
+    let Event::Ended { sent, received } = report.event else {
+        panic!("the connection has not ended");
+    };
+    assert_eq!((sent, received), (9, 9));
+}
+
+#[test]
+fn dropping_it_makes_the_last_reports_before_it_returns() {
+    // A destination that neither reads nor closes until it is told to.
+    let (release, released) = mpsc::channel::<()>();
+    let (port, _) = destination(move |_connection| released.recv());
+    let case = Case::new(&[("127.0.0.1", port)]);
+    let _client = case.open(port);
+    assert!(matches!(case.report().event, Event::Allowed));
+
+    let Case { reports, relay, .. } = case;
+    drop(relay);
+
+    let last = reports.into_inner().unwrap().try_recv();
+    let last = last.map(|report| report.event);
+    assert!(matches!(last, Ok(Event::Ended { .. })), "{last:?}");
+    release.send(()).unwrap();
+}
+
+#[test]
+fn dropping_it_does_not_wait_for_a_client_that_has_not_asked_yet() {
+    let patient = Proxy {
+        request_limit: Duration::from_secs(60),
+        ..proxy(&[])
+    };
+    let case = Case::start(LOOPBACK, patient);
+    let mut client = case.connect();
+    // The proxy has the connection once it has taken these bytes.
+    client.write_all(b"CONNECT ").unwrap();
+    let started = Instant::now();
+    drop(case);
+    assert!(started.elapsed() < PATIENCE);
+    assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+}

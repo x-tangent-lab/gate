@@ -1,0 +1,425 @@
+# relay
+
+Connect each connection accepted on a socket to its destination, or refuse it, and copy the bytes both ways.
+
+## Scope
+
+- Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks for a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy.
+- Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, or an address.
+- Look names up on its own side, so the client needs no name service.
+- Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
+- Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks.
+- Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
+- Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that is not `CONNECT`, and 400 for a request it cannot read or that does not come in time.
+- Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
+- Stop when the caller drops it: the listening socket closes and every connection ends.
+
+It is built on the `forward` crate, which serves the socket and copies the bytes. The relay adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
+
+## What it does not do
+
+- Read what a connection carries. Encryption stays between the client and its destination.
+- Serve a request for a page over plain HTTP. It answers 405.
+- Carry UDP, or the traffic of a program that does not use a proxy.
+
+## What it must not know
+
+Sandboxes, agents, or anything of a project that uses it. A caller gives it a listening socket and a list. Where the socket lives and who connects to it is the caller's business.
+
+## The command
+
+The crate is a library, and a command that does the same from a file. `relay serve <file>` serves the address that a TOML file names as the proxy that the file describes, until it is killed.
+
+**The file** holds what the library is given, under the same names:
+
+- `listen`: the address to listen on, such as `"127.0.0.1:3128"`. With port 0, the system chooses a free one.
+- `[proxy]`:
+  - `allow`: the destinations it lets connections through to. Each is a host, a colon and a port: `"example.com:443"` for a name, `"*.example.com:443"` for every name under a name, `"192.0.2.7:443"` or `"[2001:db8::7]:443"` for an address.
+  - `request_limit`: how long a client may take to send its request. Without this key it is `"10s"`.
+  - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
+  - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
+
+A key that is none of these is an error, and nothing is served.
+
+**The command**
+
+- Prints where it listens, then one line for each thing that happens to a connection, as it happens. Each line starts with the number of the connection, and a `-` stands for a destination that could not be read:
+
+  ```text
+  listening on 127.0.0.1:3128
+  1 allowed example.com:443
+  1 ended example.com:443 sent 517 received 4096
+  2 refused example.org:443 not listed
+  3 refused - unreadable request
+  ```
+
+- Ends every connection when it is killed.
+- Ends with 1 when it cannot serve what the file says.
+
+A program goes through the relay when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`.
+
+**What a file cannot say**, and only the library does:
+
+- Serve a socket that exists already, such as one that listens in another network.
+- Give the reports to the code of a caller.
+
+**In a build**, the command and what reads the file come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows. With neither, the crate is the library and depends on `forward` alone.
+
+## Requirements
+
+A Unix system. It has only been run on Linux.
+
+## Examples
+
+Each example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. `cargo test` runs both.
+
+The destinations are servers on the loopback, so the examples need no internet. The commands use `python3` for a web server, and `curl` for a client: with `-p`, it asks the proxy for a connection to the server, as a program does for an `https` address.
+
+### Let a connection through
+
+```toml
+# through.toml
+listen = "127.0.0.1:3129"
+
+[proxy]
+# A web server of this machine. An address of this machine is reached only
+# when the list holds that address itself.
+allow = ["127.0.0.1:8733"]
+```
+
+The page of the server comes through the proxy. It is asked for again until both listen.
+
+```console
+$ python3 -m http.server --bind 127.0.0.1 8733 > /dev/null 2>&1 & server=$!
+$ relay serve through.toml > /dev/null & relay=$!
+$ until curl -sf -p -x 127.0.0.1:3129 -o page.html http://127.0.0.1:8733/; do sleep 0.1; done
+$ grep -c "Directory listing" page.html
+2
+$ kill $server $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+use relay::{Destination, Proxy};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // The destination: a server that greets whoever connects.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    thread::spawn(move || {
+        if let Ok((mut connection, _)) = server.accept() {
+            let _ = connection.write_all(b"hello from the destination\n");
+        }
+    });
+
+    // The proxy, on a listening socket of the caller's choice.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let proxy = Proxy {
+        allow: vec![Destination {
+            host: "127.0.0.1".into(),
+            port,
+        }],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    let _relay = relay::serve(listener, proxy, |_report| {})?;
+
+    // A client asks the proxy for the destination, as a program does when
+    // `HTTPS_PROXY` names the proxy.
+    let mut client = TcpStream::connect(address)?;
+    client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())?;
+    let mut client = BufReader::new(client);
+    let mut answer = String::new();
+    client.read_line(&mut answer)?;
+    assert_eq!(answer, "HTTP/1.1 200 Connection established\r\n");
+    // An empty line ends the answer.
+    client.read_line(&mut answer)?;
+
+    // From here on, the client talks to the destination.
+    let mut greeting = String::new();
+    client.read_to_string(&mut greeting)?;
+    assert_eq!(greeting, "hello from the destination\n");
+    Ok(())
+}
+```
+
+</details>
+
+### Refuse a destination that is not on the list
+
+```toml
+# refuse.toml
+listen = "127.0.0.1:3130"
+
+[proxy]
+# One name, and every name under another.
+allow = ["example.com:443", "*.example.net:443"]
+```
+
+Another name, then a listed name with another port: the proxy answers 403 to each.
+
+```console
+$ relay serve refuse.toml > reports.txt & relay=$!
+$ until grep -q listening reports.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -w "%{http_connect}\n" -p -x 127.0.0.1:3130 http://example.org:443/
+403
+$ curl -s -o /dev/null -w "%{http_connect}\n" -p -x 127.0.0.1:3130 http://example.com:80/
+403
+$ kill $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use relay::{Destination, Proxy};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let proxy = Proxy {
+        // One name, and every name under another.
+        allow: vec![
+            Destination {
+                host: "example.com".into(),
+                port: 443,
+            },
+            Destination {
+                host: "*.example.net".into(),
+                port: 443,
+            },
+        ],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    let _relay = relay::serve(listener, proxy, |_report| {})?;
+
+    // Another name, then a listed name with another port.
+    for target in ["example.org:443", "example.com:80"] {
+        let mut client = TcpStream::connect(address)?;
+        client.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())?;
+        // The proxy answers and closes the connection.
+        let mut answer = String::new();
+        client.read_to_string(&mut answer)?;
+        assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    }
+    Ok(())
+}
+```
+
+</details>
+
+### See what happens to each connection
+
+```toml
+# reports.toml
+listen = "127.0.0.1:3131"
+
+[proxy]
+allow = ["127.0.0.1:8735"]
+```
+
+The first connection asks for a destination that is not on the list, and the second one is let through.
+
+```console
+$ python3 -m http.server --bind 127.0.0.1 8735 > /dev/null 2>&1 & server=$!
+$ until curl -sf -o /dev/null http://127.0.0.1:8735/; do sleep 0.1; done
+$ relay serve reports.toml > reports.txt & relay=$!
+$ until grep -q listening reports.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -p -x 127.0.0.1:3131 http://example.org:443/
+$ curl -s -o /dev/null -p -x 127.0.0.1:3131 http://127.0.0.1:8735/
+$ until grep -q ended reports.txt; do sleep 0.1; done
+$ head -3 reports.txt
+listening on 127.0.0.1:3131
+1 refused example.org:443 not listed
+2 allowed 127.0.0.1:8735
+$ tail -1 reports.txt | cut -d " " -f 1-4
+2 ended 127.0.0.1:8735 sent
+$ kill $server $relay
+```
+
+The last line goes on with the bytes that the connection carried each way, which depend on the versions of `curl` and of `python3`.
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use relay::{Destination, Event, Proxy, Refusal};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // The destination sends five bytes and closes.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    thread::spawn(move || {
+        if let Ok((mut connection, _)) = server.accept() {
+            let _ = connection.write_all(b"hello");
+        }
+    });
+    let destination = Destination {
+        host: "127.0.0.1".into(),
+        port,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let proxy = Proxy {
+        allow: vec![destination.clone()],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    // The relay calls this from its own threads, so the reports are sent to
+    // this one.
+    let (sender, reports) = mpsc::channel();
+    let _relay = relay::serve(listener, proxy, move |report| {
+        let _ = sender.send(report);
+    })?;
+
+    // The first connection asks for a destination that is not on the list.
+    let mut client = TcpStream::connect(address)?;
+    client.write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")?;
+    let report = reports.recv()?;
+    assert_eq!(report.connection, 1);
+    let asked = Destination {
+        host: "example.org".into(),
+        port: 443,
+    };
+    assert_eq!(report.destination, Some(asked));
+    assert!(matches!(report.event, Event::Refused(Refusal::NotListed)));
+
+    // The second one is let through, receives the five bytes and leaves.
+    let mut client = TcpStream::connect(address)?;
+    client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())?;
+    let report = reports.recv()?;
+    assert_eq!(report.connection, 2);
+    assert_eq!(report.destination, Some(destination));
+    assert!(matches!(report.event, Event::Allowed));
+    client.read_to_string(&mut String::new())?;
+    drop(client);
+    let report = reports.recv()?;
+    assert!(matches!(
+        report.event,
+        Event::Ended {
+            sent: 0,
+            received: 5
+        }
+    ));
+    Ok(())
+}
+```
+
+</details>
+
+### List the address of a name that leads to this machine
+
+```toml
+# name-alone.toml
+listen = "127.0.0.1:3132"
+
+[proxy]
+# `localhost` is on the list, but it leads to this machine, and its address
+# is not on the list.
+allow = ["localhost:8737"]
+```
+
+```toml
+# name-and-address.toml
+listen = "127.0.0.1:3133"
+
+[proxy]
+# With the address on the list as well, the connection is let through.
+allow = ["localhost:8737", "127.0.0.1:8737"]
+```
+
+```console
+$ python3 -m http.server --bind 127.0.0.1 8737 > /dev/null 2>&1 & server=$!
+$ until curl -sf -o /dev/null http://127.0.0.1:8737/; do sleep 0.1; done
+$ relay serve name-alone.toml > alone.txt & alone=$!
+$ relay serve name-and-address.toml > both.txt & both=$!
+$ until grep -q listening alone.txt && grep -q listening both.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -w "%{http_connect}\n" -p -x 127.0.0.1:3132 http://localhost:8737/
+403
+$ curl -s -o /dev/null -w "%{http_connect}\n" -p -x 127.0.0.1:3133 http://localhost:8737/
+200
+$ kill $server $alone $both
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+use relay::{Destination, Proxy, Relay};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A service that only this machine should reach.
+    let service = TcpListener::bind("127.0.0.1:0")?;
+    let port = service.local_addr()?.port();
+    let listed = |host: &str| Destination {
+        host: host.into(),
+        port,
+    };
+
+    // `localhost` is on the list, but it leads to this machine, and its
+    // address is not on the list.
+    let (address, _relay) = serve(vec![listed("localhost")])?;
+    assert_eq!(ask(address, port)?, "HTTP/1.1 403 Forbidden\r\n");
+
+    // With the address on the list as well, the connection is let through.
+    let (address, _relay) = serve(vec![listed("localhost"), listed("127.0.0.1")])?;
+    assert_eq!(ask(address, port)?, "HTTP/1.1 200 Connection established\r\n");
+    Ok(())
+}
+
+/// Serves a proxy with this list on a free port of the loopback.
+fn serve(allow: Vec<Destination>) -> Result<(SocketAddr, Relay), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let proxy = Proxy {
+        allow,
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    Ok((address, relay::serve(listener, proxy, |_report| {})?))
+}
+
+/// Asks the proxy for `localhost` at this port, and returns the first line
+/// of its answer.
+fn ask(proxy: SocketAddr, port: u16) -> Result<String, Box<dyn Error>> {
+    let mut client = TcpStream::connect(proxy)?;
+    client.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n").as_bytes())?;
+    let mut answer = String::new();
+    BufReader::new(client).read_line(&mut answer)?;
+    Ok(answer)
+}
+```
+
+</details>
