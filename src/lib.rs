@@ -12,7 +12,8 @@ use std::io;
 use std::net::TcpListener;
 use std::time::Duration;
 
-use port_forward::{Connection, Serving};
+use port_forward::Serving;
+use port_forward::tcp::{self, Connection};
 
 pub use text::NotADestination;
 
@@ -175,7 +176,7 @@ pub fn serve(
 ) -> io::Result<Relay> {
     let max_connections = proxy.max_connections;
     let each = move |connection: Connection<'_>| carry(&proxy, &report, connection);
-    let serving = port_forward::serve(listener, max_connections, each)?;
+    let serving = tcp::serve(listener, max_connections, each)?;
     Ok(Relay { _serving: serving })
 }
 
