@@ -1,5 +1,6 @@
 //! The HTTP that a proxy speaks with its client: reading the request for a
-//! destination, and answering it.
+//! destination, which asks to connect to it or for a page of it, and
+//! answering it.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -15,12 +16,24 @@ const LONGEST: usize = 8192;
 /// What ends a request: the empty line after its last header.
 const END: &[u8] = b"\r\n\r\n";
 
+/// What a client asks for with the request that it opens its connection
+/// with.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub destination: Destination,
+    /// For a request for a page, that request as the destination takes it,
+    /// which goes to the destination before anything else. The destination
+    /// then answers the client itself. It is `None` for a request to
+    /// connect, which the proxy answers.
+    pub page: Option<Vec<u8>>,
+}
+
 /// Reads the request that a client opens its connection with, and returns
-/// the destination it asks for.
+/// what it asks for.
 ///
 /// Nothing after the request is taken from the connection, so whatever the
 /// client sends next goes to the destination.
-pub(crate) fn read(client: &TcpStream, limit: Duration) -> Result<Destination, Refusal> {
+pub(crate) fn read(client: &TcpStream, limit: Duration) -> Result<Asked, Refusal> {
     let request = read_request(client, limit).ok_or(Refusal::Unreadable)?;
     parse(&request)
 }
@@ -82,27 +95,102 @@ fn read_request(mut client: &TcpStream, limit: Duration) -> Option<Vec<u8>> {
     None
 }
 
-/// Reads the first line of a request, such as
-/// `CONNECT example.com:443 HTTP/1.1`. The headers that follow change
-/// nothing.
-fn parse(request: &[u8]) -> Result<Destination, Refusal> {
+/// Reads a request by its first line, such as
+/// `CONNECT example.com:443 HTTP/1.1` or `GET http://example.com/ HTTP/1.1`.
+/// The headers of a request to connect change nothing. Those of a request
+/// for a page go on to the destination.
+fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     let request = str::from_utf8(request).map_err(|_| Refusal::Unreadable)?;
-    let mut words = request.lines().next().unwrap_or_default().split(' ');
-    let (Some(method), Some(target), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+    let (first, headers) = request.split_once("\r\n").unwrap_or_default();
+    let mut words = first.split(' ');
+    let (Some(method), Some(target), Some(version @ ("HTTP/1.0" | "HTTP/1.1")), None) =
         (words.next(), words.next(), words.next(), words.next())
     else {
         return Err(Refusal::Unreadable);
     };
-    if method != "CONNECT" {
+    if method == "CONNECT" {
+        let destination = destination(target).ok_or(Refusal::Unreadable)?;
+        return Ok(Asked {
+            destination,
+            page: None,
+        });
+    }
+    // Any other request is for a page, which names its destination with
+    // the address of the page. It is not for this proxy otherwise.
+    let scheme = target.get(..PLAIN.len()).unwrap_or_default();
+    if method.is_empty() || !scheme.eq_ignore_ascii_case(PLAIN) {
         return Err(Refusal::NotATunnel);
     }
-    let (host, port) = host_and_port(target).ok_or(Refusal::Unreadable)?;
-    let host = match host {
-        Host::Address(address) => Some(address.to_string()),
-        Host::Written(host) => name(host),
+    let address = &target[PLAIN.len()..];
+    let (host, path) = match address.find(['/', '?']) {
+        Some(at) => address.split_at(at),
+        None => (address, ""),
     };
-    let host = host.ok_or(Refusal::Unreadable)?;
-    Ok(Destination { host, port })
+    // A page with no port is on the one of plain HTTP.
+    let with_port = format!("{host}:80");
+    let destination = destination(host)
+        .or_else(|| destination(&with_port))
+        .ok_or(Refusal::Unreadable)?;
+    let page = for_the_destination(method, path, version, host, headers);
+    Ok(Asked {
+        destination,
+        page: Some(page),
+    })
+}
+
+/// What the address of a page starts with, when the page is over plain
+/// HTTP.
+const PLAIN: &str = "http://";
+
+/// The headers of a request that are for the proxy, or that the proxy
+/// writes itself: the destination gets none of them from the client.
+const NOT_PASSED_ON: [&str; 5] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+];
+
+/// The request for a page as its destination takes it: the path of the
+/// page in the place of its address, the host that the address names
+/// whatever the client wrote for one, and the order to close the
+/// connection after the answer, so that one connection carries one
+/// request to one destination.
+fn for_the_destination(
+    method: &str,
+    path: &str,
+    version: &str,
+    host: &str,
+    headers: &str,
+) -> Vec<u8> {
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let mut request = format!("{method} {slash}{path} {version}\r\nHost: {host}\r\n");
+    let mut passed_on = true;
+    for line in headers.split("\r\n").filter(|line| !line.is_empty()) {
+        // A line that starts with a blank goes on with the header before.
+        if !line.starts_with([' ', '\t']) {
+            let name = line.split(':').next().unwrap_or_default().trim_end();
+            let kept = |dropped: &&str| name.eq_ignore_ascii_case(dropped);
+            passed_on = !NOT_PASSED_ON.iter().any(kept);
+        }
+        if passed_on {
+            request.push_str(line);
+            request.push_str("\r\n");
+        }
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    request.into_bytes()
+}
+
+/// The destination that a host and a port name, as a request writes them.
+fn destination(target: &str) -> Option<Destination> {
+    let (host, port) = host_and_port(target)?;
+    let host = match host {
+        Host::Address(address) => address.to_string(),
+        Host::Written(host) => name(host)?,
+    };
+    Some(Destination { host, port })
 }
 
 /// A name or an IPv4 address in lower case and without a final dot, or
@@ -120,7 +208,16 @@ mod tests {
 
     fn asked(first_line: &str) -> Result<(String, u16), Refusal> {
         let request = format!("{first_line}\r\nHost: ignored\r\n\r\n");
-        parse(request.as_bytes()).map(|destination| (destination.host, destination.port))
+        let asked = parse(request.as_bytes())?;
+        Ok((asked.destination.host, asked.destination.port))
+    }
+
+    /// The request for a page that goes on to its destination, as text,
+    /// and that destination.
+    fn page(request: &str) -> (String, String) {
+        let asked = parse(request.as_bytes()).unwrap();
+        let page = String::from_utf8(asked.page.expect("a page")).unwrap();
+        (asked.destination.to_string(), page)
     }
 
     #[test]
@@ -131,11 +228,93 @@ mod tests {
         assert_eq!(ipv6, ("2001:db8::7".into(), 80));
     }
 
+    /// A request that names no destination is not for a proxy: one for a
+    /// path alone, or for an address that is not over plain HTTP.
     #[test]
-    fn another_method_is_not_a_tunnel() {
-        for line in ["GET http://example.com/ HTTP/1.1", "POST / HTTP/1.0"] {
+    fn a_request_that_names_no_destination_is_not_for_a_proxy() {
+        for line in [
+            "GET / HTTP/1.1",
+            "POST / HTTP/1.0",
+            "GET https://example.com/ HTTP/1.1",
+            "GET ftp://example.com/ HTTP/1.1",
+            "GET example.com:80 HTTP/1.1",
+            "OPTIONS * HTTP/1.1",
+        ] {
             assert!(matches!(asked(line), Err(Refusal::NotATunnel)), "{line}");
         }
+    }
+
+    /// A request for a page names its destination with the address of the
+    /// page, on port 80 when the address has none. It goes on with the
+    /// path in the place of the address, and a path of `/` when the address
+    /// has none.
+    #[test]
+    fn a_request_for_a_page_goes_on_with_its_path() {
+        for (address, destination, path, host) in [
+            ("http://example.com/", "example.com:80", "/", "example.com"),
+            ("http://example.com", "example.com:80", "/", "example.com"),
+            (
+                "HTTP://Example.COM:8080/a/b?c=d",
+                "example.com:8080",
+                "/a/b?c=d",
+                "Example.COM:8080",
+            ),
+            (
+                "http://example.com?c=d",
+                "example.com:80",
+                "/?c=d",
+                "example.com",
+            ),
+            (
+                "http://192.0.2.7:81/x",
+                "192.0.2.7:81",
+                "/x",
+                "192.0.2.7:81",
+            ),
+            (
+                "http://[2001:db8::7]/x",
+                "[2001:db8::7]:80",
+                "/x",
+                "[2001:db8::7]",
+            ),
+        ] {
+            let request = format!("GET {address} HTTP/1.1\r\n\r\n");
+            let expected =
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            assert_eq!(page(&request), (destination.into(), expected), "{address}");
+        }
+        for unreadable in [
+            "http://",
+            "http://:80/",
+            "http://user@example.com/",
+            "http://exa mple/",
+        ] {
+            let request = format!("GET {unreadable} HTTP/1.1\r\n\r\n");
+            assert!(parse(request.as_bytes()).is_err(), "{unreadable}");
+        }
+    }
+
+    /// The destination gets the headers of the client, but the ones that
+    /// are for the proxy. It gets the host that the address names, whatever
+    /// the client wrote for one, so that a request cannot be for another
+    /// site than the one that was allowed. And it is told to close the
+    /// connection after its answer.
+    #[test]
+    fn a_request_for_a_page_goes_on_without_what_was_for_the_proxy() {
+        let request = "POST http://example.com/form HTTP/1.0\r\n\
+                       Host: elsewhere.test\r\n\
+                       Accept: text/plain,\r\n\ttext/html\r\n\
+                       Proxy-Connection: keep-alive\r\n\
+                       proxy-authorization: Basic abc\r\n\
+                       Connection: keep-alive,\r\n upgrade\r\n\
+                       Keep-Alive: timeout=5\r\n\
+                       Content-Length: 4\r\n\r\n";
+        let expected = "POST /form HTTP/1.0\r\n\
+                        Host: example.com\r\n\
+                        Accept: text/plain,\r\n\ttext/html\r\n\
+                        Content-Length: 4\r\n\
+                        Connection: close\r\n\r\n";
+        assert_eq!(page(request), ("example.com:80".into(), expected.into()));
     }
 
     #[test]

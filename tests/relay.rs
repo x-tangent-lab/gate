@@ -284,6 +284,60 @@ fn a_connection_that_is_quiet_for_too_long_ends() {
     assert_eq!(read_all(&client), "");
 }
 
+/// A request for a page over plain HTTP goes on to the server of the page,
+/// as that server takes it, with the body that follows it, and the server
+/// answers the client itself. A page of a destination that is not on the
+/// list is refused as any connection is.
+#[test]
+fn a_request_for_a_page_goes_on_to_its_server_which_answers_it() {
+    // A server that reads a request and its body of four bytes, says what
+    // it read, and closes.
+    let (port, heard) = destination(|mut connection| {
+        let mut request = Vec::new();
+        let mut byte = [0u8];
+        while !request.ends_with(b"\r\n\r\nbody") {
+            connection.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let case = Case::new(&[("127.0.0.1", port)]);
+    let page = format!("http://127.0.0.1:{port}/page?of=it");
+    let request = format!(
+        "POST {page} HTTP/1.1\r\nHost: elsewhere.test\r\nProxy-Connection: keep-alive\r\n\
+         Content-Length: 4\r\n\r\n"
+    );
+    let mut client = case.connect();
+    client.write_all(request.as_bytes()).unwrap();
+    // The body comes after, in a piece of its own.
+    client.write_all(b"body").unwrap();
+    assert_eq!(
+        read_all(&client),
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    );
+    assert_eq!(
+        heard.recv_timeout(PATIENCE).unwrap(),
+        format!(
+            "POST /page?of=it HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\n\
+             Connection: close\r\n\r\nbody"
+        )
+    );
+    let report = case.report();
+    assert!(matches!(report.event, Event::Allowed));
+    assert_eq!(
+        report.destination.unwrap().to_string(),
+        format!("127.0.0.1:{port}")
+    );
+
+    let (_client, status) = case.request("GET http://127.0.0.1:1/ HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 403);
+    let (_client, status) = case.request("GET / HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 405);
+}
+
 #[test]
 fn refuses_a_request_that_does_not_end() {
     let case = Case::new(&[]);

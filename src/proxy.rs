@@ -2,27 +2,42 @@
 //! the connection's request, decides whether its destination is allowed,
 //! connects to it, and answers.
 
+use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 
 use crate::{Destination, Proxy, Refusal, allow, http};
 
 /// Opens the destination that `client` asks for. Returns that destination,
 /// if the request could be read, and the connection to it or why there is
-/// none. The client has been answered either way.
+/// none. The client has been answered either way, or its destination is
+/// about to answer it.
 pub(crate) fn open(
     proxy: &Proxy,
     client: &TcpStream,
 ) -> (Option<Destination>, Result<TcpStream, Refusal>) {
-    let destination = match http::read(client, proxy.request_limit) {
-        Ok(destination) => destination,
+    let asked = match http::read(client, proxy.request_limit) {
+        Ok(asked) => asked,
         Err(refusal) => {
             http::answer(client, Some(&refusal));
             return (None, Err(refusal));
         }
     };
-    let reached = reach(proxy, &destination);
-    http::answer(client, reached.as_ref().err());
-    (Some(destination), reached)
+    let reached = reach(proxy, &asked.destination).and_then(|reached| {
+        // A request for a page goes on to its destination, which answers
+        // it. The proxy answers every other request, and this one too when
+        // it cannot go on.
+        match &asked.page {
+            Some(page) => match (&reached).write_all(page) {
+                Ok(()) => Ok(reached),
+                Err(error) => Err(Refusal::Unreachable(error)),
+            },
+            None => Ok(reached),
+        }
+    });
+    if asked.page.is_none() || reached.is_err() {
+        http::answer(client, reached.as_ref().err());
+    }
+    (Some(asked.destination), reached)
 }
 
 /// Connects to a destination that the list allows.

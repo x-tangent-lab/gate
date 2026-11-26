@@ -4,13 +4,14 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 
 ## Scope
 
-- Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks for a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy.
+- Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks to connect to a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy. Or it asks for a page over plain HTTP by the address of the page, as in `GET http://example.com/`, which is what a program sends when `HTTP_PROXY` names the proxy.
+- Pass a request for a page on to the server of the page, as a server takes it: with the path in the place of the address, with the host that the address names, whatever the client wrote for one, and without the headers that were for the proxy. That server answers the client itself, and closes: a connection carries one such request.
 - Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, an address, or every host, each with one port or with every port.
 - Look names up on its own side, so the client needs no name service.
 - Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
 - Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks, or until neither has sent anything for as long as the caller allows.
 - Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
-- Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that is not `CONNECT`, and 400 for a request it cannot read or that does not come in time.
+- Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that names no destination, and 400 for a request it cannot read or that does not come in time.
 - Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
 - Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
@@ -19,8 +20,7 @@ It is built on the `port-forward` crate, which serves the socket and copies the 
 
 ## What it does not do
 
-- Read what a connection carries. Encryption stays between the client and its destination.
-- Serve a request for a page over plain HTTP. It answers 405.
+- Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
 - Carry UDP, or the traffic of a program that does not use a proxy.
 
 ## What it must not know
@@ -153,6 +153,80 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut greeting = String::new();
     client.read_to_string(&mut greeting)?;
     assert_eq!(greeting, "hello from the destination\n");
+    Ok(())
+}
+```
+
+</details>
+
+### Let a request for a page through
+
+```toml
+# page.toml
+listen = "127.0.0.1:3137"
+
+[proxy]
+allow = ["127.0.0.1:8747"]
+```
+
+Without `-p`, `curl` asks the proxy for the page itself, as a program does for an `http` address when `HTTP_PROXY` names the proxy. The relay passes the request on to the server, which answers.
+
+```console
+$ echo "a page of the server" > page.txt
+$ python3 -m http.server --bind 127.0.0.1 8747 > /dev/null 2>&1 & server=$!
+$ relay serve page.toml > /dev/null & relay=$!
+$ until curl -sf -x 127.0.0.1:3137 http://127.0.0.1:8747/page.txt; do sleep 0.1; done
+a page of the server
+$ curl -s -o /dev/null -w '%{http_code}\n' -x 127.0.0.1:3137 http://example.org/
+403
+$ kill $server $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+use relay::{Destination, Proxy};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server that says which request it got, and closes.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let mut request = [0u8; 512];
+        let count = connection.read(&mut request).unwrap();
+        let first = request[..count].split(|byte| *byte == b'\r').next().unwrap();
+        let _ = connection.write_all(b"HTTP/1.0 200 OK\r\n\r\nasked: ");
+        let _ = connection.write_all(first);
+    });
+
+    let proxy = Proxy {
+        allow: vec![Destination {
+            host: "127.0.0.1".into(),
+            port,
+        }],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+        idle_limit: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let _relay = relay::serve(listener, proxy, |_report| {})?;
+
+    // The client names the page by its address. The server gets its path.
+    let mut client = TcpStream::connect(address)?;
+    write!(client, "GET http://127.0.0.1:{port}/page.txt HTTP/1.1\r\n\r\n")?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer)?;
+    assert_eq!(answer, "HTTP/1.0 200 OK\r\n\r\nasked: GET /page.txt HTTP/1.1");
     Ok(())
 }
 ```

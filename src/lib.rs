@@ -53,9 +53,12 @@ pub const EVERY_PORT: u16 = 0;
 /// An HTTP proxy that lets connections through to the destinations on its
 /// list, and refuses the rest.
 ///
-/// A client asks for a destination with `CONNECT host:port`, which is what a
-/// program sends when `HTTPS_PROXY` names the proxy. Once let through, its
-/// bytes are copied to the destination and back as they are.
+/// A client asks to connect to a destination with `CONNECT host:port`,
+/// which is what a program sends when `HTTPS_PROXY` names the proxy. Once
+/// let through, its bytes are copied to the destination and back as they
+/// are. Or it asks for a page over plain HTTP by the address of the page,
+/// which is what a program sends when `HTTP_PROXY` names the proxy: that
+/// request goes on to the server of the page, which answers it.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -127,8 +130,8 @@ pub enum Refusal {
     /// Its request could not be read: it was not HTTP, it was too long, or
     /// it did not come in time.
     Unreadable,
-    /// It asked for something other than a connection to a destination, such
-    /// as a page over plain HTTP.
+    /// It named no destination: it asked neither to connect to one, nor
+    /// for a page over plain HTTP by the address of the page.
     NotATunnel,
     /// Its destination is not on the list.
     NotListed,
@@ -162,7 +165,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::Unreadable => formatter.write_str("unreadable request"),
-            Refusal::NotATunnel => formatter.write_str("not a request to connect"),
+            Refusal::NotATunnel => formatter.write_str("not a request for a destination"),
             Refusal::NotListed => formatter.write_str("not listed"),
             Refusal::Local => formatter.write_str("local address not listed"),
             Refusal::Unreachable(error) => write!(formatter, "unreachable: {error}"),
