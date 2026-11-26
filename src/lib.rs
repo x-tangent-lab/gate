@@ -95,6 +95,16 @@ pub struct Proxy {
     /// likes.
     #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
     pub idle_limit: Option<Duration>,
+    /// Another HTTP proxy to go out through, for a relay that reaches
+    /// nothing by itself. Each destination that is let through is asked of
+    /// that proxy, which looks its name up and connects to it. `None`
+    /// connects to the destinations themselves.
+    ///
+    /// The other proxy is reached wherever it is, on the list or not. The
+    /// relay then cannot see which address a name leads to, so a name on
+    /// the list is let through whatever it leads to.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub through: Option<Destination>,
 }
 
 /// Something that happened to one connection.
@@ -212,6 +222,7 @@ pub fn serve(
         connect_limit,
         max_connections,
         idle_limit,
+        through,
     } = proxy;
     let allow = Arc::new(RwLock::new(allow));
     let list = Arc::clone(&allow);
@@ -225,6 +236,7 @@ pub fn serve(
             connect_limit,
             max_connections,
             idle_limit,
+            through: through.clone(),
         };
         carry(&proxy, &report, connection);
     };

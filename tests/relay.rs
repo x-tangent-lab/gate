@@ -94,6 +94,7 @@ fn proxy(allow: &[(&str, u16)]) -> Proxy {
         connect_limit: PATIENCE,
         max_connections: 64,
         idle_limit: None,
+        through: None,
     }
 }
 
@@ -439,6 +440,78 @@ fn a_client_of_socks_is_served_on_the_same_socket_and_by_the_same_list() {
     assert_eq!(socks(&case, &[0], &asked).2, opened(7));
     // A client that only offers a password is told that no way is taken.
     assert_eq!(socks(&case, &[2], &[]).1, [5, 0xff]);
+}
+
+/// A relay that goes out through another proxy asks that proxy for each
+/// destination that its own list lets through, and passes a request for a
+/// page on to it as a proxy takes one. What its own list does not hold
+/// never reaches the other proxy, and what the other proxy refuses is not
+/// reachable.
+#[test]
+fn a_relay_goes_out_through_another_proxy() {
+    let (port, _) = destination(shout);
+    // A server that says the first line of the request it gets.
+    let (page_port, _) = destination(|mut connection| {
+        let mut request = [0u8; 512];
+        let count = connection.read(&mut request).unwrap();
+        let line = request[..count]
+            .split(|byte| *byte == b'\r')
+            .next()
+            .unwrap();
+        connection.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        connection.write_all(line).unwrap();
+    });
+    // The other proxy is a relay too, with a list of its own.
+    let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
+    let inner = Proxy {
+        through: Some(Destination {
+            host: "127.0.0.1".into(),
+            port: outer.address.port(),
+        }),
+        ..proxy(&[
+            ("127.0.0.1", port),
+            ("127.0.0.1", page_port),
+            ("127.0.0.1", 9),
+        ])
+    };
+    let inner = Case::start(LOOPBACK, inner);
+    let asked_of_outer = |outer: &Case| {
+        let report = outer.report();
+        assert!(matches!(report.event, Event::Allowed | Event::Refused(_)));
+        report.destination.unwrap().to_string()
+    };
+
+    // A connection goes through both, and carries bytes both ways.
+    let mut client = inner.open(port);
+    assert!(matches!(inner.report().event, Event::Allowed));
+    assert_eq!(asked_of_outer(&outer), format!("127.0.0.1:{port}"));
+    client.write_all(b"ping").unwrap();
+    assert_eq!(read_as_many(&client, "PING"), "PING");
+
+    // What the inner list does not hold is refused there, and what the
+    // other proxy refuses is not reachable.
+    assert_eq!(inner.ask("127.0.0.1", 1).1, 403);
+    assert!(matches!(
+        inner.report().event,
+        Event::Refused(Refusal::NotListed)
+    ));
+    assert_eq!(inner.ask("127.0.0.1", 9).1, 502);
+    let Event::Refused(Refusal::Unreachable(why)) = inner.report().event else {
+        panic!("the other proxy refuses it");
+    };
+    assert!(why.to_string().ends_with("answered 403"), "{why}");
+    // The other proxy heard of the second, and never of the first.
+    assert_eq!(asked_of_outer(&outer), "127.0.0.1:9");
+
+    // A request for a page goes through both, and its server gets the path.
+    let mut client = inner.connect();
+    let request = format!("GET http://127.0.0.1:{page_port}/page HTTP/1.1\r\n\r\n");
+    client.write_all(request.as_bytes()).unwrap();
+    assert_eq!(
+        read_all(&client),
+        "HTTP/1.0 200 OK\r\n\r\nGET /page HTTP/1.1"
+    );
+    assert_eq!(asked_of_outer(&outer), format!("127.0.0.1:{page_port}"));
 }
 
 #[test]

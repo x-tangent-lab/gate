@@ -21,11 +21,19 @@ const END: &[u8] = b"\r\n\r\n";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Asked {
     pub destination: Destination,
-    /// For a request for a page, that request as the destination takes it,
-    /// which goes to the destination before anything else. The destination
-    /// then answers the client itself. It is `None` for a request to
-    /// connect, which the proxy answers.
-    pub page: Option<Vec<u8>>,
+    /// For a request for a page, that request, which goes on before
+    /// anything else. Whoever it goes on to then answers the client. It is
+    /// `None` for a request to connect, which the proxy answers.
+    pub page: Option<Page>,
+}
+
+/// A request for a page, in the two forms it goes on in.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Page {
+    /// As the server of the page takes it: with the path of the page.
+    pub for_its_server: Vec<u8>,
+    /// As another proxy takes it: with the address of the page.
+    pub for_a_proxy: Vec<u8>,
 }
 
 /// Reads the request that a client opens its connection with, and returns
@@ -55,9 +63,9 @@ pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
     let _ = client.write_all(answer);
 }
 
-/// Reads up to the end of the request and no further, or `None` when no
-/// whole request comes before the deadline.
-fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
+/// Reads up to the end of a request or of an answer and no further, or
+/// `None` when none comes whole before the deadline.
+pub(crate) fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
     while request.len() <= LONGEST {
@@ -130,7 +138,12 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     let destination = destination(host)
         .or_else(|| destination(&with_port))
         .ok_or(Refusal::Unreadable)?;
-    let page = for_the_destination(method, path, version, host, headers);
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let passed_on = |target: String| passed_on(method, &target, version, host, headers);
+    let page = Page {
+        for_its_server: passed_on(format!("{slash}{path}")),
+        for_a_proxy: passed_on(format!("{PLAIN}{host}{slash}{path}")),
+    };
     Ok(Asked {
         destination,
         page: Some(page),
@@ -151,20 +164,13 @@ const NOT_PASSED_ON: [&str; 5] = [
     "proxy-authorization",
 ];
 
-/// The request for a page as its destination takes it: the path of the
-/// page in the place of its address, the host that the address names
-/// whatever the client wrote for one, and the order to close the
-/// connection after the answer, so that one connection carries one
-/// request to one destination.
-fn for_the_destination(
-    method: &str,
-    path: &str,
-    version: &str,
-    host: &str,
-    headers: &str,
-) -> Vec<u8> {
-    let slash = if path.starts_with('/') { "" } else { "/" };
-    let mut request = format!("{method} {slash}{path} {version}\r\nHost: {host}\r\n");
+/// A request for a page as it goes on, for this target: the host that the
+/// address of the page names, whatever the client wrote for one, the
+/// client's headers but the ones that were for the proxy, and the order to
+/// close the connection after the answer, so that one connection carries
+/// one request to one destination.
+fn passed_on(method: &str, target: &str, version: &str, host: &str, headers: &str) -> Vec<u8> {
+    let mut request = format!("{method} {target} {version}\r\nHost: {host}\r\n");
     let mut passed_on = true;
     for line in headers.split("\r\n").filter(|line| !line.is_empty()) {
         // A line that starts with a blank goes on with the header before.
@@ -206,8 +212,21 @@ mod tests {
     /// and that destination.
     fn page(request: &str) -> (String, String) {
         let asked = parse(request.as_bytes()).unwrap();
-        let page = String::from_utf8(asked.page.expect("a page")).unwrap();
-        (asked.destination.to_string(), page)
+        let page = asked.page.expect("a page");
+        // The form for a proxy differs by the address alone.
+        let server = String::from_utf8(page.for_its_server).unwrap();
+        let proxy = String::from_utf8(page.for_a_proxy).unwrap();
+        let (first, rest) = server.split_once(' ').unwrap();
+        let (_, after) = proxy.split_once(' ').unwrap();
+        let host = rest
+            .split("Host: ")
+            .nth(1)
+            .unwrap()
+            .split('\r')
+            .next()
+            .unwrap();
+        assert_eq!(after, format!("http://{host}{rest}"), "{first}");
+        (asked.destination.to_string(), server)
     }
 
     #[test]

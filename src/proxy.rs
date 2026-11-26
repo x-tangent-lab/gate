@@ -2,9 +2,9 @@
 //! the connection's request, decides whether its destination is allowed,
 //! connects to it, and answers.
 
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::http::Asked;
 use crate::{Destination, Proxy, Refusal, allow, http, socks};
@@ -26,16 +26,17 @@ pub(crate) fn open(
             return (None, Err(refusal));
         }
     };
-    let reached = reach(proxy, &asked.destination).and_then(|reached| {
+    let reached = reach(proxy, &asked).and_then(|reached| {
         // A request for a page goes on to its destination, which answers
         // it. The proxy answers every other request, and this one too when
         // it cannot go on.
-        match &asked.page {
-            Some(page) => match (&reached).write_all(page) {
-                Ok(()) => Ok(reached),
-                Err(error) => Err(Refusal::Unreachable(error)),
-            },
-            None => Ok(reached),
+        let page = asked.page.as_ref().map(|page| match proxy.through {
+            Some(_) => &page.for_a_proxy,
+            None => &page.for_its_server,
+        });
+        match page.map(|page| (&reached).write_all(page)) {
+            Some(Err(error)) => Err(Refusal::Unreachable(error)),
+            _ => Ok(reached),
         }
     });
     if asked.page.is_none() || reached.is_err() {
@@ -86,11 +87,15 @@ impl Speech {
     }
 }
 
-/// Connects to a destination that the list allows.
-fn reach(proxy: &Proxy, destination: &Destination) -> Result<TcpStream, Refusal> {
-    let Destination { host, port } = destination;
+/// Connects to a destination that the list allows: to the destination
+/// itself, or to the proxy that this one goes out through.
+fn reach(proxy: &Proxy, asked: &Asked) -> Result<TcpStream, Refusal> {
+    let Destination { host, port } = &asked.destination;
     if !allow::lists(&proxy.allow, host, *port) {
         return Err(Refusal::NotListed);
+    }
+    if let Some(other) = &proxy.through {
+        return through(other, asked, proxy.connect_limit).map_err(Refusal::Unreachable);
     }
     let addresses = (host.as_str(), *port)
         .to_socket_addrs()
@@ -109,4 +114,48 @@ fn reach(proxy: &Proxy, destination: &Destination) -> Result<TcpStream, Refusal>
         }
     }
     Err(refusal)
+}
+
+/// Connects to another proxy. For a request to connect, asks it for the
+/// destination, and returns once it has opened the way there. A request
+/// for a page is not asked for: it goes on to that proxy as it is.
+fn through(other: &Destination, asked: &Asked, limit: Duration) -> io::Result<TcpStream> {
+    let mut unreachable = io::Error::new(ErrorKind::NotFound, "the proxy has no address");
+    let mut reached = None;
+    for address in (other.host.as_str(), other.port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, limit) {
+            Ok(connected) => {
+                reached = Some(connected);
+                break;
+            }
+            Err(error) => unreachable = error,
+        }
+    }
+    let reached = reached.ok_or(unreachable)?;
+    if asked.page.is_some() {
+        return Ok(reached);
+    }
+    let destination = &asked.destination;
+    let request = format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n");
+    (&reached).write_all(request.as_bytes())?;
+    let silent = || {
+        io::Error::new(
+            ErrorKind::TimedOut,
+            "the proxy it goes out through said nothing",
+        )
+    };
+    let answer = http::read_request(&reached, Instant::now() + limit).ok_or_else(silent)?;
+    // The answer starts as `HTTP/1.1 200 Connection established` does.
+    let status = answer
+        .split(|byte| *byte == b' ')
+        .nth(1)
+        .unwrap_or_default();
+    if status.first() == Some(&b'2') && status.len() == 3 {
+        Ok(reached)
+    } else {
+        let status = String::from_utf8_lossy(status);
+        Err(io::Error::other(format!(
+            "the proxy it goes out through answered {status}"
+        )))
+    }
 }

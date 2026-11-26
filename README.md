@@ -14,6 +14,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
 - Refuse everything else, with the answer that SOCKS has for it, or with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that names no destination, and 400 for a request it cannot read or that does not come in time.
 - Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
+- Go out through another HTTP proxy when it is told of one, for a host that reaches nothing by itself: each destination that the list lets through is asked of that proxy, which looks its name up and connects to it.
 - Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
 
@@ -23,6 +24,8 @@ It is built on the `port-forward` crate, which serves the socket and copies the 
 
 - Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
 - Carry UDP, or the traffic of a program that does not use a proxy.
+- Say who it is to the proxy that it goes out through, or go out through one that speaks SOCKS.
+- Check which address a name leads to when it goes out through another proxy, which is the one that looks the name up. An address that a client asks for as such is still checked.
 - Ask a client of SOCKS who it is, listen for a connection on its behalf, or speak an earlier version of SOCKS.
 
 ## What it must not know
@@ -42,6 +45,7 @@ The crate is a library, and a command that does the same from a file. `relay ser
   - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
   - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
   - `idle_limit`: how long a connection that was let through may be quiet, both ways together, before it ends. Without this key, it may be quiet for as long as it likes.
+  - `through`: another HTTP proxy to go out through, as a host, a colon and a port, such as `"proxy.example.com:8080"`. Without this key, the relay connects to the destinations itself.
 
 A key that is none of these is an error, and nothing is served.
 
@@ -137,6 +141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let _relay = relay::serve(listener, proxy, |_report| {})?;
 
@@ -218,6 +223,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -288,6 +294,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -311,6 +318,116 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut greeting = String::new();
     client.read_to_string(&mut greeting)?;
     assert_eq!(greeting, "hello");
+    Ok(())
+}
+```
+
+</details>
+
+### Go out through another proxy
+
+A host inside some networks reaches nothing by itself: everything goes out through the proxy of the network. A relay on such a host is told of that proxy. Here another relay stands for it.
+
+```toml
+# network.toml
+# The proxy of the network, which reaches the server.
+listen = "127.0.0.1:3140"
+
+[proxy]
+allow = ["127.0.0.1:8753"]
+```
+
+```toml
+# inside.toml
+listen = "127.0.0.1:3139"
+
+[proxy]
+allow = ["127.0.0.1:8753"]
+through = "127.0.0.1:3140"
+```
+
+The client asks the relay, which asks the proxy of the network. What that one printed shows that the connection went through it.
+
+```console
+$ echo "a page of the server" > through.txt
+$ python3 -m http.server --bind 127.0.0.1 8753 > /dev/null 2>&1 & server=$!
+$ relay serve network.toml > network.txt & network=$!
+$ relay serve inside.toml > /dev/null & relay=$!
+$ until curl -sf -p -x 127.0.0.1:3139 http://127.0.0.1:8753/through.txt; do sleep 0.1; done
+a page of the server
+$ grep -c "allowed 127.0.0.1:8753" network.txt
+1
+$ kill $server $network $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use relay::{Destination, Proxy, Relay};
+
+/// Serves a free port of the loopback as a proxy with this list, which
+/// goes out through this other proxy if there is one. `asked` is told each
+/// destination that comes to it.
+fn serve(
+    allow: &Destination,
+    through: Option<SocketAddr>,
+    asked: mpsc::Sender<String>,
+) -> Result<(SocketAddr, Relay), Box<dyn Error>> {
+    let proxy = Proxy {
+        allow: vec![allow.clone()],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+        idle_limit: None,
+        through: through.map(|other| Destination {
+            host: other.ip().to_string(),
+            port: other.port(),
+        }),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let relay = relay::serve(listener, proxy, move |report| {
+        if let (relay::Event::Allowed, Some(destination)) = (report.event, report.destination) {
+            let _ = asked.send(destination.to_string());
+        }
+    })?;
+    Ok((address, relay))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server that greets whoever connects.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let _ = connection.write_all(b"hello");
+    });
+    let destination = Destination {
+        host: "127.0.0.1".into(),
+        port,
+    };
+
+    // The proxy of the network, and a relay that goes out through it.
+    let (teller, asked_of_the_network) = mpsc::channel();
+    let (network, _network) = serve(&destination, None, teller)?;
+    let (teller, _asked) = mpsc::channel();
+    let (address, _relay) = serve(&destination, Some(network), teller)?;
+
+    let mut client = TcpStream::connect(address)?;
+    write!(client, "CONNECT {destination} HTTP/1.1\r\n\r\n")?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer)?;
+    assert_eq!(answer, "HTTP/1.1 200 Connection established\r\n\r\nhello");
+    // The proxy of the network was asked for the destination.
+    assert_eq!(asked_of_the_network.recv()?, destination.to_string());
     Ok(())
 }
 ```
@@ -370,6 +487,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let _relay = relay::serve(listener, proxy, |_report| {})?;
 
@@ -454,6 +572,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     // The relay calls this from its own threads, so the reports are sent to
     // this one.
@@ -551,6 +670,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -632,6 +752,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -725,6 +846,7 @@ fn serve(allow: Vec<Destination>) -> Result<(SocketAddr, Relay), Box<dyn Error>>
         connect_limit: Duration::from_secs(10),
         max_connections: 64,
         idle_limit: None,
+        through: None,
     };
     Ok((address, relay::serve(listener, proxy, |_report| {})?))
 }
