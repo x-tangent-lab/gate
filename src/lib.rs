@@ -24,12 +24,19 @@ pub use text::NotADestination;
 /// - a name, such as `example.com`, which stands for itself only;
 /// - `*.` and a name, such as `*.example.com`, which stands for every name
 ///   under that one, and not for the name itself;
-/// - an address, such as `192.0.2.7` or `2001:db8::7`.
+/// - an address, such as `192.0.2.7` or `2001:db8::7`;
+/// - `*` alone, which stands for every name, and for every address but the
+///   ones that are on this machine or on a private network. Those are on
+///   a list as themselves only.
 ///
 /// Names are compared without regard to case.
 ///
 /// As text it is the host, a colon and the port, such as `example.com:443`,
 /// with an IPv6 address between brackets, such as `[2001:db8::7]:443`.
+///
+/// In a list, an entry may stand for more than one destination. A host of
+/// `*` alone stands for every host, and a port of [`EVERY_PORT`], which is
+/// written `*`, for every port: `example.com:*`, `*:443`, `*:*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String"))]
@@ -37,6 +44,10 @@ pub struct Destination {
     pub host: String,
     pub port: u16,
 }
+
+/// The port of an entry of a list that stands for every port. No
+/// connection is ever asked for with it.
+pub const EVERY_PORT: u16 = 0;
 
 /// An HTTP proxy that lets connections through to the destinations on its
 /// list, and refuses the rest.

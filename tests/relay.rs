@@ -202,6 +202,34 @@ fn refuses_a_listed_name_that_leads_to_this_machine_when_its_address_is_not_list
     ));
 }
 
+/// The entry for everything opens nothing of this machine: a destination
+/// here is refused, asked for by its address or by a name that leads to it,
+/// and is reached once its address is on the list, with every port.
+#[test]
+fn the_entry_for_everything_does_not_stand_for_this_machine() {
+    let (destination, port) = idle_destination();
+    let case = Case::new(&[("*", relay::EVERY_PORT)]);
+    for (host, refusal) in [
+        ("127.0.0.1", Refusal::NotListed),
+        ("localhost", Refusal::Local),
+    ] {
+        let (_client, status) = case.ask(host, port);
+        assert_eq!(status, 403, "{host}");
+        let Event::Refused(refused) = case.report().event else {
+            panic!("{host} is refused");
+        };
+        assert_eq!(format!("{refused:?}"), format!("{refusal:?}"), "{host}");
+    }
+    assert!(!was_reached(&destination));
+
+    let case = Case::new(&[("*", relay::EVERY_PORT), ("127.0.0.1", relay::EVERY_PORT)]);
+    for host in ["127.0.0.1", "localhost"] {
+        let (_client, status) = case.ask(host, port);
+        assert_eq!(status, 200, "{host}");
+    }
+    assert!(was_reached(&destination));
+}
+
 #[test]
 fn refuses_a_request_that_does_not_end() {
     let case = Case::new(&[]);

@@ -3,17 +3,25 @@
 
 use std::net::IpAddr;
 
-use crate::Destination;
+use crate::{Destination, EVERY_PORT};
+
+/// The host of an entry that stands for every host.
+const EVERY_HOST: &str = "*";
 
 /// Whether the list holds this host with this port. The host is a name in
 /// lower case, or an address.
 pub(crate) fn lists(allow: &[Destination], host: &str, port: u16) -> bool {
-    match host.parse() {
-        // No pattern for names stands for an address.
-        Ok(address) => lists_address(allow, address, port),
+    match host.parse::<IpAddr>() {
+        // No pattern for names stands for an address. The entry for every
+        // host does, but for an address that is local: those are listed
+        // themselves.
+        Ok(address) => {
+            let every = |entry: &Destination| entry.host == EVERY_HOST && takes(entry, port);
+            lists_address(allow, address, port) || (!is_local(address) && allow.iter().any(every))
+        }
         Err(_) => allow
             .iter()
-            .any(|entry| entry.port == port && covers(&entry.host, host)),
+            .any(|entry| takes(entry, port) && covers(&entry.host, host)),
     }
 }
 
@@ -22,12 +30,21 @@ pub(crate) fn lists_address(allow: &[Destination], address: IpAddr, port: u16) -
     let address = address.to_canonical();
     allow.iter().any(|entry| {
         let listed = entry.host.parse::<IpAddr>();
-        entry.port == port && listed.is_ok_and(|listed| listed.to_canonical() == address)
+        takes(entry, port) && listed.is_ok_and(|listed| listed.to_canonical() == address)
     })
+}
+
+/// Whether an entry of the list stands for this port: for its own, or for
+/// every port when it is written with none.
+fn takes(entry: &Destination, port: u16) -> bool {
+    entry.port == EVERY_PORT || entry.port == port
 }
 
 /// Whether an entry of the list stands for this name.
 fn covers(entry: &str, name: &str) -> bool {
+    if entry == EVERY_HOST {
+        return true;
+    }
     let entry = entry.strip_suffix('.').unwrap_or(entry);
     match entry.strip_prefix('*') {
         // Every name under the entry's, which leaves at least one character
@@ -109,11 +126,60 @@ mod tests {
     }
 
     #[test]
-    fn a_star_alone_or_inside_a_name_stands_for_nothing() {
-        let allow = list(&[("*", 443), ("*example.com", 443), ("www.*.com", 443)]);
+    fn a_star_inside_a_name_stands_for_nothing() {
+        let allow = list(&[("*example.com", 443), ("www.*.com", 443), ("*.", 443)]);
         assert!(!lists(&allow, "example.com", 443));
         assert!(!lists(&allow, "wwwexample.com", 443));
         assert!(!lists(&allow, "www.example.com", 443));
+    }
+
+    /// A star alone stands for every name and for every address, with the
+    /// port of its entry. An address that is local is still listed as
+    /// itself only, so that the entry for everything opens nothing of this
+    /// machine or of its network.
+    #[test]
+    fn a_star_alone_stands_for_every_host_that_is_not_local() {
+        let allow = list(&[("*", 443)]);
+        assert!(lists(&allow, "example.com", 443));
+        assert!(lists(&allow, "a.b.example.org", 443));
+        assert!(lists(&allow, "192.0.2.7", 443));
+        assert!(lists(&allow, "2001:db8::7", 443));
+        assert!(!lists(&allow, "example.com", 80));
+        for local in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.1",
+            "169.254.169.254",
+            "::1",
+        ] {
+            assert!(!lists(&allow, local, 443), "{local}");
+            assert!(
+                !lists_address(&allow, local.parse().unwrap(), 443),
+                "{local}"
+            );
+        }
+        // A name is on the list, whatever it leads to: where it leads is
+        // checked once it is looked up, against the addresses of the list.
+        assert!(lists(&allow, "localhost", 443));
+    }
+
+    /// An entry that is written with no port stands for every port of its
+    /// host, and for no other host.
+    #[test]
+    fn an_entry_with_no_port_stands_for_every_port_of_its_host() {
+        let allow = list(&[("example.com", 0), ("*.example.org", 0), ("127.0.0.1", 0)]);
+        for port in [1, 80, 443, 65535] {
+            assert!(lists(&allow, "example.com", port));
+            assert!(lists(&allow, "www.example.org", port));
+            assert!(lists(&allow, "127.0.0.1", port));
+            assert!(lists_address(&allow, "127.0.0.1".parse().unwrap(), port));
+            assert!(!lists(&allow, "example.net", port));
+            assert!(!lists(&allow, "127.0.0.2", port));
+        }
+        // Everything, but what is local.
+        let allow = list(&[("*", 0)]);
+        assert!(lists(&allow, "example.net", 8080) && lists(&allow, "192.0.2.7", 22));
+        assert!(!lists(&allow, "127.0.0.1", 8080));
     }
 
     #[test]

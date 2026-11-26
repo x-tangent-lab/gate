@@ -5,7 +5,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 ## Scope
 
 - Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks for a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy.
-- Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, or an address.
+- Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, an address, or every host, each with one port or with every port.
 - Look names up on its own side, so the client needs no name service.
 - Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
 - Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks.
@@ -34,7 +34,7 @@ The crate is a library, and a command that does the same from a file. `relay ser
 
 - `listen`: the address to listen on, such as `"127.0.0.1:3128"`. With port 0, the system chooses a free one.
 - `[proxy]`:
-  - `allow`: the destinations it lets connections through to. Each is a host, a colon and a port: `"example.com:443"` for a name, `"*.example.com:443"` for every name under a name, `"192.0.2.7:443"` or `"[2001:db8::7]:443"` for an address.
+  - `allow`: the destinations it lets connections through to. Each is a host, a colon and a port: `"example.com:443"` for a name, `"*.example.com:443"` for every name under a name, `"192.0.2.7:443"` or `"[2001:db8::7]:443"` for an address. A `*` in the place of the port stands for every port, as in `"example.com:*"`, and a `*` alone in the place of the host for every host, as in `"*:443"`. So `"*:*"` is everything, but what is on this machine or on a private network: an address there is let through only when the list holds that address itself.
   - `request_limit`: how long a client may take to send its request. Without this key it is `"10s"`.
   - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
   - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
@@ -327,6 +327,83 @@ fn main() -> Result<(), Box<dyn Error>> {
             received: 5
         }
     ));
+    Ok(())
+}
+```
+
+</details>
+
+### Let everything through, to see what is asked for
+
+```toml
+# everything.toml
+listen = "127.0.0.1:3135"
+
+[proxy]
+# Every host that is not on this machine or on a private network, with every
+# port. Then this machine's loopback, which the first entry does not stand
+# for, with every port too.
+allow = ["*:*", "127.0.0.1:*"]
+```
+
+A program is run once behind such a proxy, and what the proxy prints is the list that the program needs. Here the program asks for a web server of this machine, which the second entry lets through.
+
+```console
+$ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & server=$!
+$ until curl -sf -o /dev/null http://127.0.0.1:8741/; do sleep 0.1; done
+$ relay serve everything.toml > asked.txt & relay=$!
+$ until grep -q listening asked.txt; do sleep 0.1; done
+$ curl -s -o /dev/null -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
+$ until grep -q ended asked.txt; do sleep 0.1; done
+$ grep allowed asked.txt
+1 allowed 127.0.0.1:8741
+$ kill $server $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use relay::{Destination, EVERY_PORT, Event, Proxy};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server of this machine, which nothing has to reach here.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+
+    let entry = |host: &str| Destination {
+        host: host.into(),
+        port: EVERY_PORT,
+    };
+    let proxy = Proxy {
+        allow: vec![entry("*"), entry("127.0.0.1")],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let (reports, asked) = mpsc::channel();
+    let _relay = relay::serve(listener, proxy, move |report| {
+        let _ = reports.send(report);
+    })?;
+
+    let mut client = TcpStream::connect(address)?;
+    write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n")?;
+    let mut answer = [0; 12];
+    client.read_exact(&mut answer)?;
+    assert_eq!(&answer, b"HTTP/1.1 200");
+
+    // What was asked for is what a list for this client needs.
+    let report = asked.recv()?;
+    assert!(matches!(report.event, Event::Allowed));
+    assert_eq!(report.destination.unwrap().to_string(), format!("127.0.0.1:{port}"));
     Ok(())
 }
 ```

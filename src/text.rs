@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
-use crate::Destination;
+use crate::{Destination, EVERY_PORT};
 
 /// The host of a destination, as a text gives it.
 pub(crate) enum Host<'a> {
@@ -43,7 +43,7 @@ impl fmt::Display for NotADestination {
         let text = &self.0;
         write!(
             formatter,
-            "`{text}` is not a host, a colon and a port from 1 to 65535"
+            "`{text}` is not a host, a colon and a port, which is from 1 to 65535, or `*` in a list"
         )
     }
 }
@@ -51,12 +51,17 @@ impl fmt::Display for NotADestination {
 impl std::error::Error for NotADestination {}
 
 /// Reads an entry of a list, such as `example.com:443`, `*.example.com:443`
-/// or `[2001:db8::7]:443`. The host is kept as it is written.
+/// or `[2001:db8::7]:443`. The host is kept as it is written. A `*` in the
+/// place of the port stands for every port.
 impl FromStr for Destination {
     type Err = NotADestination;
 
     fn from_str(text: &str) -> Result<Destination, NotADestination> {
-        let host = match host_and_port(text) {
+        // The host of an entry for every port is read as that of an entry
+        // for one.
+        let one_port = text.strip_suffix(":*").map(|host| format!("{host}:1"));
+        let every_port = one_port.is_some();
+        let host = match host_and_port(one_port.as_deref().unwrap_or(text)) {
             Some((Host::Address(address), port)) => Some((address.to_string(), port)),
             // A colon in a host is that of an address without its brackets.
             Some((Host::Written(host), port)) if !host.is_empty() && !host.contains(':') => {
@@ -65,6 +70,7 @@ impl FromStr for Destination {
             _ => None,
         };
         let (host, port) = host.ok_or_else(|| NotADestination(text.to_owned()))?;
+        let port = if every_port { EVERY_PORT } else { port };
         Ok(Destination { host, port })
     }
 }
@@ -80,6 +86,7 @@ impl TryFrom<String> for Destination {
 impl fmt::Display for Destination {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Destination { host, port } = self;
+        let port: &dyn fmt::Display = if *port == EVERY_PORT { &'*' } else { port };
         if host.contains(':') {
             write!(formatter, "[{host}]:{port}")
         } else {
@@ -99,12 +106,13 @@ mod tests {
         let hosts = [
             "example.com",
             "*.example.com",
+            "*",
             "192.0.2.7",
             "2001:db8::7",
             "::1",
         ];
         for host in hosts {
-            for port in [1, 443, 65535] {
+            for port in [EVERY_PORT, 1, 443, 65535] {
                 let destination = Destination {
                     host: host.into(),
                     port,
