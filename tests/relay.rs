@@ -338,6 +338,109 @@ fn a_request_for_a_page_goes_on_to_its_server_which_answers_it() {
     assert_eq!(status, 405);
 }
 
+/// What a client of SOCKS 5 writes to ask for a destination, after it has
+/// offered to say nothing of who it is: the destination as an address of
+/// either family, or as a name.
+fn socks_request(asked: u8, host: &str, port: u16) -> Vec<u8> {
+    let mut request = vec![5, asked, 0];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => {
+            request.push(1);
+            request.extend(address.octets());
+        }
+        Ok(std::net::IpAddr::V6(address)) => {
+            request.push(4);
+            request.extend(address.octets());
+        }
+        Err(_) => {
+            request.extend([3, host.len() as u8]);
+            request.extend(host.as_bytes());
+        }
+    }
+    request.extend(port.to_be_bytes());
+    request
+}
+
+/// Speaks SOCKS 5 to the proxy: offers these ways to say who it is, and
+/// when the proxy takes one, asks for this. Returns the connection and the
+/// two answers of the proxy.
+fn socks(case: &Case, ways: &[u8], request: &[u8]) -> (TcpStream, [u8; 2], Vec<u8>) {
+    let mut client = case.connect();
+    let mut greeting = vec![5, ways.len() as u8];
+    greeting.extend(ways);
+    client.write_all(&greeting).unwrap();
+    let mut way = [0; 2];
+    client.read_exact(&mut way).unwrap();
+    client.write_all(request).unwrap();
+    let mut answer = vec![0; 10];
+    let read = client.read(&mut answer).unwrap_or(0);
+    answer.truncate(read);
+    (client, way, answer)
+}
+
+/// The same socket takes clients of SOCKS 5, which the first byte of a
+/// connection tells from the others. A destination is judged by the same
+/// list, given as an address of either family or as a name, and its
+/// connection carries bytes both ways. The refusals have the answers of the
+/// protocol: not allowed, not reachable, not what a proxy does.
+#[test]
+fn a_client_of_socks_is_served_on_the_same_socket_and_by_the_same_list() {
+    const CONNECT: u8 = 1;
+    let opened = |reply: u8| vec![5, reply, 0, 1, 0, 0, 0, 0, 0, 0];
+    let (port, _) = destination(shout);
+    let (other, other_port) = idle_destination();
+    let case = Case::new(&[("127.0.0.1", port), ("localhost", port), ("127.0.0.1", 1)]);
+
+    // Let through, and bytes go both ways. A client of HTTP is still
+    // served beside it.
+    let asked = socks_request(CONNECT, "127.0.0.1", port);
+    let (mut client, way, answer) = socks(&case, &[2, 0], &asked);
+    assert_eq!((way, answer), ([5, 0], opened(0)));
+    client.write_all(b"ping").unwrap();
+    assert_eq!(read_as_many(&client, "PING"), "PING");
+    let report = case.report();
+    assert!(matches!(report.event, Event::Allowed));
+    assert_eq!(
+        report.destination.unwrap().to_string(),
+        format!("127.0.0.1:{port}")
+    );
+    assert_eq!(case.ask("example.org", 443).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::NotListed)
+    ));
+
+    // Refused, by address of either family and by name, with what was
+    // asked for in the report.
+    for (host, written) in [
+        ("127.0.0.1", "127.0.0.1"),
+        ("::1", "[::1]"),
+        ("Example.ORG", "example.org"),
+    ] {
+        let asked = socks_request(CONNECT, host, other_port);
+        assert_eq!(socks(&case, &[0], &asked).2, opened(2), "{host}");
+        let report = case.report();
+        assert!(
+            matches!(report.event, Event::Refused(Refusal::NotListed)),
+            "{host}"
+        );
+        assert_eq!(
+            report.destination.unwrap().to_string(),
+            format!("{written}:{other_port}")
+        );
+    }
+    assert!(!was_reached(&other));
+
+    // Nothing listens there: not reachable.
+    let asked = socks_request(CONNECT, "127.0.0.1", 1);
+    assert_eq!(socks(&case, &[0], &asked).2, opened(4));
+    // To listen for a connection is not what this proxy does.
+    let asked = socks_request(2, "127.0.0.1", port);
+    assert_eq!(socks(&case, &[0], &asked).2, opened(7));
+    // A client that only offers a password is told that no way is taken.
+    assert_eq!(socks(&case, &[2], &[]).1, [5, 0xff]);
+}
+
 #[test]
 fn refuses_a_request_that_does_not_end() {
     let case = Case::new(&[]);

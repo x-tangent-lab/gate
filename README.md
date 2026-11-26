@@ -5,13 +5,14 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 ## Scope
 
 - Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks to connect to a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy. Or it asks for a page over plain HTTP by the address of the page, as in `GET http://example.com/`, which is what a program sends when `HTTP_PROXY` names the proxy.
+- Serve clients of SOCKS 5 on the same socket, which the first byte of a connection tells from the others. A client asks to connect to a destination, by its name or by its address, and is judged by the same list.
 - Pass a request for a page on to the server of the page, as a server takes it: with the path in the place of the address, with the host that the address names, whatever the client wrote for one, and without the headers that were for the proxy. That server answers the client itself, and closes: a connection carries one such request.
 - Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, an address, or every host, each with one port or with every port.
 - Look names up on its own side, so the client needs no name service.
 - Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
 - Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks, or until neither has sent anything for as long as the caller allows.
 - Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
-- Refuse everything else with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that names no destination, and 400 for a request it cannot read or that does not come in time.
+- Refuse everything else, with the answer that SOCKS has for it, or with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that names no destination, and 400 for a request it cannot read or that does not come in time.
 - Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
 - Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
@@ -22,6 +23,7 @@ It is built on the `port-forward` crate, which serves the socket and copies the 
 
 - Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
 - Carry UDP, or the traffic of a program that does not use a proxy.
+- Ask a client of SOCKS who it is, listen for a connection on its behalf, or speak an earlier version of SOCKS.
 
 ## What it must not know
 
@@ -59,7 +61,7 @@ A key that is none of these is an error, and nothing is served.
 - Ends every connection when it is killed.
 - Ends with 1 when it cannot serve what the file says.
 
-A program goes through the relay when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`.
+A program goes through the relay when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`, or `ALL_PROXY=socks5h://127.0.0.1:3128` for one that speaks SOCKS. With the `h`, the program leaves names to the relay, which is what a list of names needs.
 
 **What a file cannot say**, and only the library does:
 
@@ -227,6 +229,88 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut answer = String::new();
     client.read_to_string(&mut answer)?;
     assert_eq!(answer, "HTTP/1.0 200 OK\r\n\r\nasked: GET /page.txt HTTP/1.1");
+    Ok(())
+}
+```
+
+</details>
+
+### Serve a client that speaks SOCKS
+
+```toml
+# socks.toml
+listen = "127.0.0.1:3138"
+
+[proxy]
+allow = ["127.0.0.1:8749"]
+```
+
+The same relay serves both kinds of client. With `--socks5-hostname`, `curl` speaks SOCKS 5 and leaves names to the proxy.
+
+```console
+$ echo "a page of the server" > socks.txt
+$ python3 -m http.server --bind 127.0.0.1 8749 > /dev/null 2>&1 & server=$!
+$ relay serve socks.toml > /dev/null & relay=$!
+$ until curl -sf --socks5-hostname 127.0.0.1:3138 http://127.0.0.1:8749/socks.txt; do sleep 0.1; done
+a page of the server
+$ curl -s --socks5-hostname 127.0.0.1:3138 http://example.org/ || echo "refused"
+refused
+$ kill $server $relay
+```
+
+<details>
+<summary>The same with the library</summary>
+
+```rust
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+use relay::{Destination, Proxy};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // A server that greets whoever connects.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let _ = connection.write_all(b"hello");
+    });
+
+    let proxy = Proxy {
+        allow: vec![Destination {
+            host: "127.0.0.1".into(),
+            port,
+        }],
+        request_limit: Duration::from_secs(10),
+        connect_limit: Duration::from_secs(10),
+        max_connections: 64,
+        idle_limit: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let _relay = relay::serve(listener, proxy, |_report| {})?;
+
+    // A client of SOCKS 5 offers to say nothing of who it is, which the
+    // relay takes. Then it asks to connect to an IPv4 address.
+    let mut client = TcpStream::connect(address)?;
+    client.write_all(&[5, 1, 0])?;
+    let mut way = [0; 2];
+    client.read_exact(&mut way)?;
+    assert_eq!(way, [5, 0]);
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend(port.to_be_bytes());
+    client.write_all(&request)?;
+    let mut answer = [0; 10];
+    client.read_exact(&mut answer)?;
+    assert_eq!(answer[..2], [5, 0]);
+
+    // The connection now leads to the server.
+    let mut greeting = String::new();
+    client.read_to_string(&mut greeting)?;
+    assert_eq!(greeting, "hello");
     Ok(())
 }
 ```

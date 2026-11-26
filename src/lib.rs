@@ -5,6 +5,7 @@ mod http;
 mod proxy;
 #[cfg(feature = "serde")]
 mod read;
+mod socks;
 mod text;
 
 use std::fmt;

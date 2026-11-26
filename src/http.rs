@@ -4,9 +4,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::text::{Host, host_and_port};
+use crate::text::{Host, host_and_port, name};
 use crate::{Destination, Refusal};
 
 /// A request is given up once more than this many bytes have come without
@@ -33,8 +33,8 @@ pub(crate) struct Asked {
 ///
 /// Nothing after the request is taken from the connection, so whatever the
 /// client sends next goes to the destination.
-pub(crate) fn read(client: &TcpStream, limit: Duration) -> Result<Asked, Refusal> {
-    let request = read_request(client, limit).ok_or(Refusal::Unreadable)?;
+pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Asked, Refusal> {
+    let request = read_request(client, deadline).ok_or(Refusal::Unreadable)?;
     parse(&request)
 }
 
@@ -56,9 +56,8 @@ pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
 }
 
 /// Reads up to the end of the request and no further, or `None` when no
-/// whole request comes within the limit.
-fn read_request(mut client: &TcpStream, limit: Duration) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + limit;
+/// whole request comes before the deadline.
+fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
     while request.len() <= LONGEST {
@@ -191,15 +190,6 @@ fn destination(target: &str) -> Option<Destination> {
         Host::Written(host) => name(host)?,
     };
     Some(Destination { host, port })
-}
-
-/// A name or an IPv4 address in lower case and without a final dot, or
-/// `None` when `host` holds anything that neither is written with.
-fn name(host: &str) -> Option<String> {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
-    let named = !host.is_empty() && host.len() <= 253 && host.bytes().all(plain);
-    named.then(|| host.to_ascii_lowercase())
 }
 
 #[cfg(test)]

@@ -34,6 +34,15 @@ pub(crate) fn host_and_port(text: &str) -> Option<(Host<'_>, u16)> {
     Some((host, port))
 }
 
+/// A name or an IPv4 address in lower case and without a final dot, or
+/// `None` when `host` holds anything that neither is written with.
+pub(crate) fn name(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+    let named = !host.is_empty() && host.len() <= 253 && host.bytes().all(plain);
+    named.then(|| host.to_ascii_lowercase())
+}
+
 /// A text that is not a destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotADestination(String);
