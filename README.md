@@ -232,7 +232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         listed("*.example.net", 443),
     ];
     let (reports, told) = mpsc::channel();
-    let (proxy, _relay) = serve(allow, None, reports.clone())?;
+    let (proxy, first_relay) = serve(allow, None, reports.clone())?;
     let connect = |proxy, to: &str| ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\nping\r\n").as_bytes());
     let through = "HTTP/1.1 200 Connection established\r\n\r\ngot: ping\r\n";
 
@@ -276,27 +276,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `localhost` leads to this machine, and is let through since its
     // address is listed too. With the name alone on a list, it is refused.
     assert_eq!(connect(proxy, &format!("localhost:{port}"))?, through);
-    let (lone, _lone) = serve(vec![listed("localhost", port)], None, mpsc::channel().0)?;
+    let (lone, lone_relay) = serve(vec![listed("localhost", port)], None, mpsc::channel().0)?;
     assert!(refused(lone, &format!("localhost:{port}"))?);
 
     // A relay that goes out through the first one.
     let allow = vec![listed("127.0.0.1", port)];
-    let (inside, _inside) = serve(allow, Some(proxy), mpsc::channel().0)?;
+    let (inside, inside_relay) = serve(allow, Some(proxy), mpsc::channel().0)?;
     assert_eq!(connect(inside, &format!("127.0.0.1:{port}"))?, through);
 
-    // What the first relay told: the five connections that were let
-    // through, each with its end, and the two refusals.
+    // A relay that stops makes its last reports first. What the first one
+    // told, then: each connection that was let through and its end, and
+    // the two refusals.
+    drop((first_relay, lone_relay, inside_relay));
     drop(reports);
-    let told: Vec<Report> = told.iter().take(12).collect();
-    let refusals = told.iter().filter(|report| {
-        matches!(report.event, Event::Refused(Refusal::NotListed))
-    });
-    assert_eq!(refusals.count(), 2);
-    let first = &told[0];
-    assert_eq!(first.connection, 1);
-    assert_eq!(first.destination, Some(listed("127.0.0.1", port)));
-    assert!(matches!(first.event, Event::Allowed));
-    // Its end says the bytes it carried each way: `ping` and the answer.
+    let told: Vec<Report> = told.iter().collect();
+    assert_eq!(told.len(), 12);
+    let refused: Vec<u64> = told
+        .iter()
+        .filter(|report| matches!(report.event, Event::Refused(Refusal::NotListed)))
+        .map(|report| report.connection)
+        .collect();
+    assert_eq!(refused, [4, 5]);
+    for connection in [1, 2, 3, 6, 7] {
+        let of = told.iter().filter(|report| report.connection == connection);
+        let events: Vec<&Event> = of.map(|report| &report.event).collect();
+        assert!(matches!(events[..], [Event::Allowed, Event::Ended { .. }]));
+    }
+    // The relay inside asked the first one for the server.
+    let asked = told.iter().find(|report| report.connection == 7);
+    assert_eq!(asked.and_then(|report| report.destination.clone()), Some(listed("127.0.0.1", port)));
+    // The end of the first connection says the bytes it carried each way:
+    // `ping` and the answer.
     let ended = told.iter().find_map(|report| match report.event {
         Event::Ended { sent, received } if report.connection == 1 => Some((sent, received)),
         _ => None,
