@@ -14,12 +14,13 @@ use test_support::trial::{self, Trial};
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Starts the command on a file that holds this text.
-fn start(name: &str, text: &str) -> Trial {
+/// Starts the command on a file that holds this text, followed by these
+/// operations.
+fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
     fs::write(&file, text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_relay"));
-    trial::start(command.arg("serve").arg(&file)).unwrap()
+    trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
 }
 
 /// Sends `request` to the proxy and returns all that comes back.
@@ -32,9 +33,10 @@ fn ask(proxy: SocketAddr, request: &str) -> String {
     answer
 }
 
-/// The command says where it listens, which a file may leave to the system,
-/// then one line for each thing that happens to a connection, as it
-/// happens.
+/// The command says where it listens, which its description may leave to
+/// the system, then one line for each thing that happens to a connection,
+/// as it happens. Its description is what its chain leaves: here a file
+/// gives a list, and operations replace the list and say where to listen.
 #[test]
 fn it_says_where_it_listens_and_what_happens_to_each_connection() {
     // A destination that sends five bytes and closes.
@@ -45,8 +47,9 @@ fn it_says_where_it_listens_and_what_happens_to_each_connection() {
             let _ = connection.unwrap().write_all(b"hello");
         }
     });
-    let file = format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [\"{destination}\"]\n");
-    let relay = start("reports", &file);
+    let file = "[proxy]\nallow = [\"example.org:443\"]\n";
+    let list = format!("proxy.allow=[\"{destination}\"]");
+    let relay = start("reports", file, &["listen=127.0.0.1:0", &list]);
 
     let line = || relay.line().expect("a line");
     let listening = line();
@@ -69,30 +72,51 @@ fn it_says_where_it_listens_and_what_happens_to_each_connection() {
 }
 
 /// A key that the description does not have, an entry of the list that is
-/// not a destination, and an address that is taken each end the command.
-/// It says what is wrong, and has served nothing.
+/// not a destination, an address that is taken, and an operation that
+/// cannot be done each end the command. It says what is wrong, and has
+/// served nothing.
 #[test]
-fn a_file_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
+fn a_description_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap();
     let file = |listen: &str, proxy: &str| format!("{listen}\n[proxy]\n{proxy}\n");
     let free = "listen = \"127.0.0.1:0\"";
     let list = "allow = [\"example.com:443\"]";
-    for (name, text, said) in [
-        ("top", file("listn = \"127.0.0.1:0\"", list), "`listn`"),
-        ("proxy", file(free, "alow = []"), "`alow`"),
+    for (name, text, operation, said) in [
+        ("top", file("listn = \"127.0.0.1:0\"", list), "", "`listn`"),
+        ("proxy", file(free, "alow = []"), "", "`alow`"),
         (
             "entry",
             file(free, "allow = [\"example.com\"]"),
+            "",
             "`example.com` is not a host",
         ),
         (
             "taken",
             file(&format!("listen = \"{taken}\""), list),
+            "",
             &taken.to_string(),
         ),
+        // An operation that is wrong is named as it was typed.
+        (
+            "typed",
+            file(free, list),
+            "proxy.max_connections=many",
+            "`proxy.max_connections=many`: ",
+        ),
+        (
+            "absent",
+            file(free, list),
+            "~proxy.idle_limit=5m",
+            "nothing is at `proxy.idle_limit`",
+        ),
     ] {
-        let relay = start(name, &text);
+        let operations: &[&str] = if operation.is_empty() {
+            &[]
+        } else {
+            &[operation]
+        };
+        let relay = start(name, &text, operations);
         assert_eq!(relay.line(), None, "{name}");
         let (status, complaint) = relay.ended().expect("the command ends");
         assert_eq!(status, Some(1), "{name}");
@@ -113,7 +137,7 @@ fn it_takes_the_list_of_its_file_again_when_the_file_changes() {
         }
     });
     let text = |list: &str| format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [{list}]\n");
-    let relay = start("changes", &text(""));
+    let relay = start("changes", &text(""), &[]);
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-changes.toml");
 
     let line = || relay.line().expect("a line");

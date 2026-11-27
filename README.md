@@ -34,9 +34,15 @@ Sandboxes, agents, or anything of a project that uses it. A caller gives it a li
 
 ## The command
 
-The crate is a library, and a command that does the same from a file. `relay serve <file>` serves the address that a TOML file names as the proxy that the file describes, until it is killed.
+The crate is a library, and a command that does the same from a description. `relay serve` is followed by that description as a chain, which the `cli-support` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
 
-**The file** holds what the library is given, under the same names:
+```text
+relay serve relay.toml
+relay serve relay.toml proxy.idle_limit=5m
+relay serve listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
+```
+
+**The description** holds what the library is given, under the same names:
 
 - `listen`: the address to listen on, such as `"127.0.0.1:3128"`. With port 0, the system chooses a free one.
 - `[proxy]`:
@@ -61,18 +67,18 @@ A key that is none of these is an error, and nothing is served.
   3 refused - unreadable request
   ```
 
-- Takes the list of the file again when the file changes, within a second or so, and prints `list read again`. No connection ends for that. The other keys are those of its start. A file that has become wrong changes nothing: the command says what is wrong on its error output and goes on with the list it had.
+- Takes the list of its chain again when one of the files of the chain changes, within a second or so, and prints `list read again`. No connection ends for that. The other keys are those of its start. A chain that has become wrong changes nothing: the command says what is wrong on its error output and goes on with the list it had.
 - Ends every connection when it is killed.
-- Ends with 1 when it cannot serve what the file says.
+- Ends with 1 when it cannot serve what it is given.
 
 A program goes through the relay when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`, or `ALL_PROXY=socks5h://127.0.0.1:3128` for one that speaks SOCKS. With the `h`, the program leaves names to the relay, which is what a list of names needs.
 
-**What a file cannot say**, and only the library does:
+**What a description cannot say**, and only the library does:
 
 - Serve a socket that exists already, such as one that listens in another network.
 - Give the reports to the code of a caller.
 
-**In a build**, the command and what reads the file come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `port-forward` alone.
+**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `port-forward` alone.
 
 ## Requirements
 

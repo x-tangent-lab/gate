@@ -1,13 +1,14 @@
-//! The `relay` command: serves the address that a file names as the proxy
-//! that the file describes, prints what happens to each connection, and
-//! takes the list of the file again each time the file changes.
+//! The `relay` command: serves the address that its description names as
+//! the proxy that it describes, prints what happens to each connection,
+//! and takes the list again each time a file of its chain changes.
 
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -15,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use relay::Proxy;
 use serde::Deserialize;
 
-/// What a file describes.
+/// What the command is given.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Serve {
@@ -25,35 +26,36 @@ struct Serve {
 }
 
 fn main() -> ExitCode {
-    let failure = match cli_support::file("relay", "serve", env::args_os().skip(1)) {
-        Ok(file) => serve(&file).to_string(),
+    let failure = match cli_support::chain("relay", "serve", env::args_os().skip(1)) {
+        Ok(chain) => serve(&chain).to_string(),
         Err(usage) => usage,
     };
     eprintln!("relay: {failure}");
     ExitCode::FAILURE
 }
 
-/// Serves what a file describes, until the command is killed. Returns only
-/// why it cannot.
-fn serve(file: &Path) -> Box<dyn Error> {
-    // The state of the file is noted before the file is read, so that no
+/// Serves what a chain describes, until the command is killed. Returns
+/// only why it cannot.
+fn serve(chain: &[OsString]) -> Box<dyn Error> {
+    // The state of the files is noted before they are read, so that no
     // change is missed.
-    let mut seen = written(file);
-    let relay = match start(file) {
+    let files = cli_support::files(chain);
+    let mut seen = written(&files);
+    let relay = match start(chain) {
         Ok(relay) => relay,
         Err(error) => return error,
     };
     // The relay serves on its own threads. This one gives it the list of
-    // the file again each time the file changes: the other keys are those
-    // of the start.
+    // the chain again each time one of its files changes: the other keys
+    // are those of the start.
     loop {
         thread::sleep(Duration::from_secs(1));
-        let now = written(file);
+        let now = written(&files);
         if now == seen {
             continue;
         }
         seen = now;
-        match cli_support::read::<Serve>(file) {
+        match cli_support::described::<Serve>(chain) {
             Ok(Serve { proxy, .. }) => {
                 relay.allow(proxy.allow);
                 say("list read again");
@@ -64,16 +66,19 @@ fn serve(file: &Path) -> Box<dyn Error> {
     }
 }
 
-/// What tells that a file has changed: when it was last written, and how
-/// long it is. It is `None` for a file that is not there.
-fn written(file: &Path) -> Option<(SystemTime, u64)> {
-    let file = fs::metadata(file).ok()?;
-    Some((file.modified().ok()?, file.len()))
+/// What tells that one of these files has changed: for each, when it was
+/// last written and how long it is, or `None` when it is not there.
+fn written(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
+    let state = |file: &PathBuf| {
+        let file = fs::metadata(file).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    };
+    files.iter().map(state).collect()
 }
 
-/// Starts to serve what a file describes, and says where it listens.
-fn start(file: &Path) -> Result<relay::Relay, Box<dyn Error>> {
-    let Serve { listen, proxy } = cli_support::read(file)?;
+/// Starts to serve what a chain describes, and says where it listens.
+fn start(chain: &[OsString]) -> Result<relay::Relay, Box<dyn Error>> {
+    let Serve { listen, proxy } = cli_support::described(chain)?;
     let listener = TcpListener::bind(listen).map_err(|error| format!("{listen}: {error}"))?;
     say(&format!("listening on {}", listener.local_addr()?));
     Ok(relay::serve(listener, proxy, |report| {
