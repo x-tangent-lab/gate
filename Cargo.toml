@@ -7,7 +7,8 @@ description = "Connect each connection accepted on a socket to its destination, 
 
 [features]
 default = ["command"]
-# A proxy and its list can be read from data.
+# A proxy and its list can be read from data and written as data, and so
+# can the reports of a relay.
 serde = ["dep:humantime-serde", "dep:serde"]
 # The `relay` command, which serves what a TOML file describes.
 command = ["serde", "dep:cli-support"]
@@ -23,6 +24,10 @@ name = "command"
 required-features = ["command"]
 
 [[test]]
+name = "data"
+required-features = ["serde"]
+
+[[test]]
 name = "readme"
 required-features = ["command"]
 
@@ -33,4 +38,5 @@ humantime-serde = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 test-support = { path = "../test-support" }

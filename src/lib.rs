@@ -7,6 +7,8 @@ mod proxy;
 mod read;
 mod socks;
 mod text;
+#[cfg(feature = "serde")]
+mod write;
 
 use std::fmt;
 use std::io;
@@ -40,8 +42,8 @@ pub use text::NotADestination;
 /// `*` alone stands for every host, and a port of [`EVERY_PORT`], which is
 /// written `*`, for every port: `example.com:*`, `*:443`, `*:*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "String"))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 pub struct Destination {
     pub host: String,
     pub port: u16,
@@ -61,7 +63,7 @@ pub const EVERY_PORT: u16 = 0;
 /// which is what a program sends when `HTTP_PROXY` names the proxy: that
 /// request goes on to the server of the page, which answers it.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct Proxy {
     /// The destinations it lets connections through to.
@@ -109,6 +111,7 @@ pub struct Proxy {
 
 /// Something that happened to one connection.
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Report {
     /// The number of the connection. The relay numbers them from 1, in the
     /// order it accepted them.
@@ -121,6 +124,8 @@ pub struct Report {
 
 /// What happened to a connection.
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Event {
     /// It was let through to its destination. An [`Event::Ended`] follows.
     Allowed,
@@ -137,6 +142,8 @@ pub enum Event {
 
 /// Why a connection was not let through.
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Refusal {
     /// Its request could not be read: it was not HTTP, it was too long, or
     /// it did not come in time.
@@ -149,8 +156,13 @@ pub enum Refusal {
     /// Its destination is on the list, but every address it leads to is on
     /// this machine or on a private network, and is not on the list itself.
     Local,
-    /// Its destination could not be reached.
-    Unreachable(io::Error),
+    /// Its destination could not be reached. As data, the error is what it
+    /// says: one that is read back says the same, and has no kind.
+    Unreachable(
+        #[cfg_attr(feature = "serde", serde(serialize_with = "write::error"))]
+        #[cfg_attr(feature = "serde", serde(deserialize_with = "read::error"))]
+        io::Error,
+    ),
 }
 
 /// One line: the number of the connection, what happened to it, the

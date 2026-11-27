@@ -72,7 +72,7 @@ A program goes through the relay when its environment names it, as in `HTTPS_PRO
 - Serve a socket that exists already, such as one that listens in another network.
 - Give the reports to the code of a caller.
 
-**In a build**, the command and what reads the file come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows. With neither, the crate is the library and depends on `port-forward` alone.
+**In a build**, the command and what reads the file come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `port-forward` alone.
 
 ## Requirements
 

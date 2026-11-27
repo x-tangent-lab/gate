@@ -92,6 +92,13 @@ impl TryFrom<String> for Destination {
     }
 }
 
+/// A destination as text, which reads back as the same destination.
+impl From<Destination> for String {
+    fn from(destination: Destination) -> String {
+        destination.to_string()
+    }
+}
+
 impl fmt::Display for Destination {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Destination { host, port } = self;
