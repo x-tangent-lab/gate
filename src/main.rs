@@ -26,8 +26,8 @@ struct Serve {
 }
 
 fn main() -> ExitCode {
-    let failure = match cli_support::chain("relay", "serve", env::args_os().skip(1)) {
-        Ok(chain) => serve(&chain).to_string(),
+    let failure = match cli_support::chain("relay", &["serve"], env::args_os().skip(1)) {
+        Ok((_, chain)) => serve(&chain).to_string(),
         Err(usage) => usage,
     };
     eprintln!("relay: {failure}");
