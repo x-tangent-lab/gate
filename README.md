@@ -34,7 +34,7 @@ Sandboxes, agents, or anything of a project that uses it. A caller gives it a li
 
 ## The command
 
-The crate is a library, and a command that does the same from a description. `relay serve` is followed by that description as a chain, which the `cli-support` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
+The crate is a library, and a command that does the same from a description. `relay serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
 
 ```text
 relay serve relay.toml
