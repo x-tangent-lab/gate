@@ -26,7 +26,7 @@ struct Serve {
 }
 
 fn main() -> ExitCode {
-    let failure = match cli_support::chain("relay", &["serve"], env::args_os().skip(1)) {
+    let failure = match clic::chain("relay", &["serve"], env::args_os().skip(1)) {
         Ok((_, chain)) => serve(&chain).to_string(),
         Err(usage) => usage,
     };
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 fn serve(chain: &[OsString]) -> Box<dyn Error> {
     // The state of the files is noted before they are read, so that no
     // change is missed.
-    let files = cli_support::files(chain);
+    let files = clic::files(chain);
     let mut seen = written(&files);
     let relay = match start(chain) {
         Ok(relay) => relay,
@@ -55,7 +55,7 @@ fn serve(chain: &[OsString]) -> Box<dyn Error> {
             continue;
         }
         seen = now;
-        match cli_support::described::<Serve>(chain) {
+        match clic::described::<Serve>(chain) {
             Ok(Serve { proxy, .. }) => {
                 relay.allow(proxy.allow);
                 say("list read again");
@@ -78,7 +78,7 @@ fn written(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
 
 /// Starts to serve what a chain describes, and says where it listens.
 fn start(chain: &[OsString]) -> Result<relay::Relay, Box<dyn Error>> {
-    let Serve { listen, proxy } = cli_support::described(chain)?;
+    let Serve { listen, proxy } = clic::described(chain)?;
     let listener = TcpListener::bind(listen).map_err(|error| format!("{listen}: {error}"))?;
     say(&format!("listening on {}", listener.local_addr()?));
     Ok(relay::serve(listener, proxy, |report| {

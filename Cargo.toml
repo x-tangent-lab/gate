@@ -11,7 +11,7 @@ default = ["command"]
 # can the reports of a relay.
 serde = ["dep:humantime-serde", "dep:serde"]
 # The `relay` command, which serves what a TOML file describes.
-command = ["serde", "dep:cli-support"]
+command = ["serde", "dep:clic"]
 
 [[bin]]
 name = "relay"
@@ -32,7 +32,7 @@ name = "readme"
 required-features = ["command"]
 
 [dependencies]
-cli-support = { path = "../cli-support", optional = true }
+clic = { workspace = true, features = ["chain"], optional = true }
 port-forward = { path = "../port-forward", default-features = false }
 humantime-serde = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
