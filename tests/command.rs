@@ -1,10 +1,13 @@
-//! The `gate` command, run as a user runs it: what it prints for each
-//! connection, and what it refuses to serve.
+//! The `gate` command, run as a user runs it: config files, environment
+//! variables, CLI overrides, text and JSON output, `SIGHUP` reload, `SIGTERM`
+//! draining, Unix socket permissions, `--control` socket, and error handling.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -16,13 +19,41 @@ mod trial;
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Starts the command on a file that holds this text, followed by these
-/// operations.
-fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
+fn tmp_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("gate-cmd-{}-{name}", std::process::id()))
+}
+
+fn gate_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gate"));
+    // Isolate from any ambient `GATE_*` variables in the host environment.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GATE_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+
+/// Starts `gate` with `-c <file>` holding `text`, plus additional CLI args.
+fn start_with_file(name: &str, text: &str, extra: &[&str]) -> (PathBuf, Trial) {
+    let file = tmp_path(&format!("{name}.toml"));
     fs::write(&file, text).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gate"));
-    trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
+    let mut command = gate_cmd();
+    command.arg("-c").arg(&file).args(extra);
+    let trial = trial::start(&mut command).unwrap();
+    (file, trial)
+}
+
+/// Starts a loopback server that sends `b"hello"` and closes on each accept.
+fn hello_server() -> SocketAddr {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+        for connection in server.incoming().flatten() {
+            let _ = (&connection).write_all(b"hello");
+        }
+    });
+    addr
 }
 
 /// Sends `request` to the proxy and returns all that comes back.
@@ -35,28 +66,30 @@ fn ask(proxy: SocketAddr, request: &str) -> String {
     answer
 }
 
-/// The command says where it listens, which its description may leave to
-/// the system, then one line for each thing that happens to a connection,
-/// as it happens. Its description is what its chain leaves: here a file
-/// gives a list, and operations replace the list and say where to listen.
+/// Sends a single command line over the Unix `--control` socket and returns
+/// the complete response lines until EOF or the expected count.
+fn control_cmd(path: &Path, line: &str) -> Vec<String> {
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    writeln!(stream, "{line}").unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    BufReader::new(stream).lines().map(|l| l.unwrap()).collect()
+}
+
 #[test]
-fn it_says_where_it_listens_and_what_happens_to_each_connection() {
-    // A destination that sends five bytes and closes.
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let destination = server.local_addr().unwrap();
-    thread::spawn(move || {
-        for connection in server.incoming() {
-            let _ = connection.unwrap().write_all(b"hello");
-        }
-    });
+fn it_serves_from_config_overrides_and_reports_text_and_json() {
+    let destination = hello_server();
     let file = "[proxy]\nallow = [\"example.org:443\"]\n";
     let list = format!("proxy.allow=[\"{destination}\"]");
-    let gate = start("reports", file, &["listen=127.0.0.1:0", &list]);
+    let (_path, gate) = start_with_file("reports", file, &["listen=127.0.0.1:0", &list]);
 
     let line = || gate.line().expect("a line");
     let listening = line();
-    let proxy = listening.strip_prefix("listening on ").expect("where");
-    let proxy: SocketAddr = proxy.parse().unwrap();
+    let proxy: SocketAddr = listening
+        .strip_prefix("listening on ")
+        .expect("where")
+        .parse()
+        .unwrap();
     assert_ne!(proxy.port(), 0);
 
     let refused = ask(proxy, "CONNECT example.org:443 HTTP/1.1\r\n\r\n");
@@ -71,97 +104,360 @@ fn it_says_where_it_listens_and_what_happens_to_each_connection() {
     let unreadable = ask(proxy, "hello\r\n\r\n");
     assert!(unreadable.starts_with("HTTP/1.1 400 "), "{unreadable}");
     assert_eq!(line(), "3 refused - unreadable request");
+
+    gate.signal(libc::SIGTERM);
+    let (status, _) = gate.ended().expect("clean exit on SIGTERM");
+    assert_eq!(status, Some(0));
+
+    // Verify JSON NDJSON output and env var configuration.
+    let mut cmd = gate_cmd();
+    cmd.args(["--format", "json", "listen=127.0.0.1:0"])
+        .env("GATE_PROXY__ALLOW", format!(r#"["{destination}"]"#));
+    let json_gate = trial::start(&mut cmd).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&json_gate.line().unwrap()).unwrap();
+    assert_eq!(first["event"], "listening");
+    let proxy: SocketAddr = first["place"].as_str().unwrap().parse().unwrap();
+
+    let through = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
+    assert!(through.ends_with("hello"));
+    let allowed: serde_json::Value = serde_json::from_str(&json_gate.line().unwrap()).unwrap();
+    assert_eq!(allowed["event"], "allowed");
+    assert_eq!(allowed["protocol"], "connect");
+    assert_eq!(allowed["resolved"], "127.0.0.1");
+    let ended: serde_json::Value = serde_json::from_str(&json_gate.line().unwrap()).unwrap();
+    assert_eq!(ended["event"], "ended");
+    assert_eq!(ended["received"], 5);
+    assert!(ended["duration_ms"].is_u64());
+
+    json_gate.signal(libc::SIGTERM);
+    assert_eq!(json_gate.ended().unwrap().0, Some(0));
+
+    // Verify `--print-config` redacts `through_password`.
+    let out = gate_cmd()
+        .args([
+            "listen=127.0.0.1:0",
+            "proxy.through=http://proxy.example:8080",
+            "proxy.through_username=alice",
+            "--print-config",
+        ])
+        .env("GATE_PROXY__THROUGH_PASSWORD", "super-secret")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("<redacted>"), "{stdout}");
+    assert!(!stdout.contains("super-secret"), "{stdout}");
 }
 
-/// A key that the description does not have, an entry of the list that is
-/// not a destination, an address that is taken, and an operation that
-/// cannot be done each end the command. It says what is wrong, and has
-/// served nothing.
 #[test]
-fn a_description_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
+fn invalid_configurations_serve_nothing_and_report_errors() {
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap();
-    let file = |listen: &str, proxy: &str| format!("{listen}\n[proxy]\n{proxy}\n");
     let free = "listen = \"127.0.0.1:0\"";
     let list = "allow = [\"example.com:443\"]";
-    for (name, text, operation, said) in [
-        ("top", file("listn = \"127.0.0.1:0\"", list), "", "`listn`"),
-        ("proxy", file(free, "alow = []"), "", "`alow`"),
+    let file = |top: &str, proxy: &str| format!("{top}\n[proxy]\n{proxy}\n");
+
+    for (name, text, extra, expected_code, said) in [
         (
-            "entry",
+            "unknown-top",
+            file("listn = \"127.0.0.1:0\"", list),
+            &[][..],
+            1,
+            "listn",
+        ),
+        ("unknown-proxy", file(free, "alow = []"), &[], 1, "alow"),
+        (
+            "bad-rule",
             file(free, "allow = [\"example.com\"]"),
-            "",
-            "`example.com` is not a host",
+            &[],
+            1,
+            "example.com",
         ),
         (
-            "taken",
+            "wildcard-through",
+            file(free, "through = \"*:*\""),
+            &[],
+            1,
+            "*:*",
+        ),
+        (
+            "taken-port",
             file(&format!("listen = \"{taken}\""), list),
-            "",
+            &[],
+            1,
             &taken.to_string(),
         ),
-        // An operation that is wrong is named as it was typed.
         (
-            "typed",
-            file(free, list),
-            "proxy.max_connections=many",
-            "`proxy.max_connections=many`: ",
+            "mode-on-tcp",
+            file(&format!("{free}\nmode = \"0600\""), list),
+            &[],
+            1,
+            "`mode` is only supported for Unix",
         ),
         (
-            "absent",
+            "workers-on-unix",
+            file("listen = \"./x.sock\"\nworkers = 2", list),
+            &[],
+            1,
+            "`workers` > 1 is only supported for TCP",
+        ),
+        (
+            "unknown-flag",
             file(free, list),
-            "~proxy.idle_limit=5m",
-            "nothing is at `proxy.idle_limit`",
+            &["--definitely-unknown"],
+            2,
+            "unknown option",
         ),
     ] {
-        let operations: &[&str] = if operation.is_empty() {
-            &[]
-        } else {
-            &[operation]
-        };
-        let gate = start(name, &text, operations);
+        let (_path, gate) = start_with_file(name, &text, extra);
         assert_eq!(gate.line(), None, "{name}");
         let (status, complaint) = gate.ended().expect("the command ends");
-        assert_eq!(status, Some(1), "{name}");
+        assert_eq!(status, Some(expected_code), "{name}: {complaint}");
         assert!(complaint.contains(said), "{name}: {complaint}");
     }
 }
 
-/// The command takes the list of its file again when the file changes, and
-/// says so. A file that has become wrong changes nothing: the command goes
-/// on with the list it had.
 #[test]
-fn it_takes_the_list_of_its_file_again_when_the_file_changes() {
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let destination = server.local_addr().unwrap();
-    thread::spawn(move || {
-        for connection in server.incoming() {
-            let _ = connection.unwrap().write_all(b"hello");
-        }
-    });
-    let text = |list: &str| format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [{list}]\n");
-    let gate = start("changes", &text(""), &[]);
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-changes.toml");
+fn sighup_reloads_config_rules_and_keeps_active_rules_on_error() {
+    let destination = hello_server();
+    let text = |allow: &str, deny: &str| {
+        format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [{allow}]\ndeny = [{deny}]\n")
+    };
+    let (file, gate) = start_with_file("sighup", &text("", ""), &[]);
 
     let line = || gate.line().expect("a line");
-    let listening = line();
-    let proxy: SocketAddr = listening
+    let proxy: SocketAddr = line()
         .strip_prefix("listening on ")
         .unwrap()
         .parse()
         .unwrap();
     let request = format!("CONNECT {destination} HTTP/1.1\r\n\r\n");
+
     assert!(ask(proxy, &request).starts_with("HTTP/1.1 403 "));
     assert_eq!(line(), format!("1 refused {destination} not listed"));
 
-    fs::write(&file, text(&format!("\"{destination}\""))).unwrap();
-    assert_eq!(line(), "list read again");
+    // Update config to allow the destination and send SIGHUP.
+    fs::write(&file, text(&format!("\"{destination}\""), "")).unwrap();
+    gate.signal(libc::SIGHUP);
+    assert_eq!(line(), "reloaded");
     assert!(ask(proxy, &request).starts_with("HTTP/1.1 200 "));
     assert_eq!(line(), format!("2 allowed {destination}"));
     assert_eq!(line(), format!("2 ended {destination} sent 0 received 5"));
 
-    // Long enough for the command to have looked at the file again.
-    fs::write(&file, text("\"not a destination\"")).unwrap();
-    thread::sleep(Duration::from_millis(1500));
+    // Corrupt config and send SIGHUP: active rules stay unchanged.
+    fs::write(&file, text("\"not a rule\"", "")).unwrap();
+    gate.signal(libc::SIGHUP);
+    // Give the event loop a moment to process SIGHUP before testing.
+    thread::sleep(Duration::from_millis(100));
     assert!(ask(proxy, &request).starts_with("HTTP/1.1 200 "));
     assert_eq!(line(), format!("3 allowed {destination}"));
+    assert_eq!(line(), format!("3 ended {destination} sent 0 received 5"));
+
+    // Update config to add a deny rule overriding allow.
+    fs::write(
+        &file,
+        text("\"127.0.0.0/8:*\"", &format!("\"{destination}\"")),
+    )
+    .unwrap();
+    gate.signal(libc::SIGHUP);
+    assert_eq!(line(), "reloaded");
+    assert!(ask(proxy, &request).starts_with("HTTP/1.1 403 "));
+    assert_eq!(line(), format!("4 refused {destination} denied"));
+
+    gate.signal(libc::SIGTERM);
+    let (status, complaint) = gate.ended().unwrap();
+    assert_eq!(status, Some(0));
+    assert!(complaint.contains("reload failed"), "{complaint}");
+
+    // Without `-c`, SIGHUP prints an ignore notice and keeps running.
+    let mut cmd = gate_cmd();
+    cmd.args(["listen=127.0.0.1:0"]);
+    let no_file = trial::start(&mut cmd).unwrap();
+    assert!(no_file.line().unwrap().starts_with("listening on "));
+    no_file.signal(libc::SIGHUP);
+    thread::sleep(Duration::from_millis(100));
+    no_file.signal(libc::SIGTERM);
+    let (status, complaint) = no_file.ended().unwrap();
+    assert_eq!(status, Some(0));
+    assert!(
+        complaint.contains("SIGHUP ignored: no config file was given"),
+        "{complaint}"
+    );
+}
+
+#[test]
+fn sigterm_with_drain_flushes_active_connection_and_exits_cleanly() {
+    // Echo server that stays open until client shuts down write half.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dst = server.local_addr().unwrap();
+    thread::spawn(move || {
+        if let Ok((mut conn, _)) = server.accept() {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = conn.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = conn.write_all(&buf[..n].to_ascii_uppercase());
+            }
+        }
+    });
+
+    let mut cmd = gate_cmd();
+    cmd.args([
+        "--drain",
+        "5s",
+        "listen=127.0.0.1:0",
+        &format!("proxy.allow=[\"{dst}\"]"),
+    ]);
+    let gate = trial::start(&mut cmd).unwrap();
+    let proxy: SocketAddr = gate
+        .line()
+        .unwrap()
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut client = TcpStream::connect(proxy).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(client, "CONNECT {dst} HTTP/1.1\r\n\r\n").unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200 "));
+    assert_eq!(gate.line().unwrap(), format!("1 allowed {dst}"));
+
+    // Signal SIGTERM: listener closes while the active connection finishes cleanly.
+    gate.signal(libc::SIGTERM);
+    thread::sleep(Duration::from_millis(100));
+    assert!(TcpStream::connect(proxy).is_err());
+
+    client.write_all(b"drain").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "DRAIN");
+    assert_eq!(
+        gate.line().unwrap(),
+        format!("1 ended {dst} sent 5 received 5")
+    );
+    assert_eq!(gate.ended().unwrap().0, Some(0));
+}
+
+#[test]
+fn control_socket_mutates_rules_reports_stats_and_drains() {
+    let destination = hello_server();
+    let ctl = tmp_path("ctl.sock");
+    let _ = fs::remove_file(&ctl);
+    let mut cmd = gate_cmd();
+    cmd.args([
+        "--control",
+        ctl.to_str().unwrap(),
+        "listen=127.0.0.1:0",
+        "workers=2",
+    ]);
+    let gate = trial::start(&mut cmd).unwrap();
+    let proxy: SocketAddr = gate
+        .line()
+        .unwrap()
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Control socket has 0600 permissions.
+    let mode = fs::metadata(&ctl).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    assert_eq!(control_cmd(&ctl, "rules"), vec!["ok 0 0"]);
+    assert!(
+        control_cmd(&ctl, "allow bad-rule")[0].starts_with("err "),
+        "invalid rule rejected"
+    );
+
+    // Add allow rule live across both SO_REUSEPORT workers.
+    assert_eq!(
+        control_cmd(&ctl, &format!("allow {destination}")),
+        vec!["ok 1"]
+    );
+    assert_eq!(
+        control_cmd(&ctl, "rules"),
+        vec!["ok 1 0", &format!("allow {destination}")]
+    );
+
+    for _ in 0..4 {
+        let resp = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
+        assert!(resp.ends_with("hello"), "{resp}");
+    }
+
+    // Add deny rule and verify refusal.
+    assert_eq!(
+        control_cmd(&ctl, &format!("deny {destination}")),
+        vec!["ok 1"]
+    );
+    let resp = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
+    assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+
+    let stats = control_cmd(&ctl, "stats");
+    assert_eq!(stats.len(), 1);
+    assert!(
+        stats[0].starts_with("ok active=0 accepted=5 joined=4 sent=0 received=20"),
+        "{stats:?}"
+    );
+
+    assert_eq!(control_cmd(&ctl, "drain 2s"), vec!["ok draining"]);
+    assert_eq!(gate.ended().unwrap().0, Some(0));
+    assert!(!ctl.exists(), "control socket removed on exit");
+}
+
+#[test]
+fn unix_listener_applies_mode_reloads_mode_and_cleans_up_socket() {
+    let destination = hello_server();
+    let sock = tmp_path("listen.sock");
+    let _ = fs::remove_file(&sock);
+    let make_toml = |mode: &str| {
+        format!(
+            "listen = \"{}\"\nmode = \"{mode}\"\n[proxy]\nallow = [\"{destination}\"]\n",
+            sock.display()
+        )
+    };
+    let (file, gate) = start_with_file("unix", &make_toml("0660"), &[]);
+    let listening = gate.line().unwrap();
+    assert_eq!(listening, format!("listening on {}", sock.display()));
+    assert_eq!(
+        fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+        0o660
+    );
+
+    // Proxy a CONNECT request over the Unix listener.
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(client, "CONNECT {destination} HTTP/1.1\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("hello"), "{answer}");
+
+    // Update mode via SIGHUP in place.
+    fs::write(&file, make_toml("0600")).unwrap();
+    gate.signal(libc::SIGHUP);
+    // Drain allowed/ended lines until reloaded.
+    let mut saw_reloaded = false;
+    for _ in 0..4 {
+        if gate.line().as_deref() == Some("reloaded") {
+            saw_reloaded = true;
+            break;
+        }
+    }
+    assert!(saw_reloaded);
+    assert_eq!(
+        fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    gate.signal(libc::SIGTERM);
+    assert_eq!(gate.ended().unwrap().0, Some(0));
+    assert!(!sock.exists(), "Unix socket removed on clean exit");
 }

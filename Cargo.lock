@@ -10,12 +10,17 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "clic"
-version = "0.1.0"
-source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v0.1.0#a8bf316577cc141fcfcf88d92bf54e927621d9fd"
+version = "1.1.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
 dependencies = [
- "serde",
+ "clic-derive",
  "toml",
 ]
+
+[[package]]
+name = "clic-derive"
+version = "1.1.0"
+source = "git+ssh://git@github.com/x-tangent-lab/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
 
 [[package]]
 name = "equivalent"
@@ -35,10 +40,13 @@ dependencies = [
 
 [[package]]
 name = "gate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clic",
+ "humantime",
  "humantime-serde",
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "wire",

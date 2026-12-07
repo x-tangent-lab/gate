@@ -1,5 +1,5 @@
-//! Starts a command in a test, gives the lines it prints as they come, and
-//! kills it when the test lets go of it.
+//! Starts a command in a test, gives the lines it prints as they come, lets
+//! tests signal it, and kills it when the test lets go of it.
 
 use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -41,6 +41,15 @@ impl Trial {
     /// has ended without one more, or when none comes within five seconds.
     pub fn line(&self) -> Option<String> {
         self.printed.recv_timeout(PATIENCE).ok()
+    }
+
+    /// Sends a POSIX signal (such as `libc::SIGHUP` or `libc::SIGTERM`) to the
+    /// child process.
+    pub fn signal(&self, sig: libc::c_int) {
+        let pid = self.command.id() as libc::pid_t;
+        // SAFETY: `pid` is the live child process owned by `self.command`.
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
     }
 
     /// Waits for the command to end by itself. Returns its status, which is

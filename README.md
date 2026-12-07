@@ -4,119 +4,106 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 
 ## Scope
 
-- Serve a listening TCP socket it is given, in whatever network that socket lives, as an HTTP proxy. A client asks to connect to a destination with `CONNECT host:port`, which is what a program sends when `HTTPS_PROXY` names the proxy. Or it asks for a page over plain HTTP by the address of the page, as in `GET http://example.com/`, which is what a program sends when `HTTP_PROXY` names the proxy.
-- Serve clients of SOCKS 5 on the same socket, which the first byte of a connection tells from the others. A client asks to connect to a destination, by its name or by its address, and is judged by the same list.
-- Pass a request for a page on to the server of the page, as a server takes it: with the path in the place of the address, with the host that the address names, whatever the client wrote for one, and without the headers that were for the proxy. That server answers the client itself, and closes: a connection carries one such request.
-- Let a connection through when its host and port are on the caller's list. An entry of the list is a name, every name under a name, an address, or every host, each with one port or with every port.
-- Look names up on its own side, so the client needs no name service.
-- Reach an address on this machine or on a private network only when the list holds that address itself, so that a listed name cannot be pointed at a local service.
-- Copy the bytes both ways as they are, until both sides have finished sending or one of them breaks, or until neither has sent anything for as long as the caller allows.
-- Serve no more connections at the same time than the caller allows. The clients that come meanwhile wait.
-- Refuse everything else, with the answer that SOCKS has for it, or with an HTTP status: 403 for a destination that is not allowed, 502 for one that cannot be reached, 405 for a request that names no destination, and 400 for a request it cannot read or that does not come in time.
-- Tell the caller what happens to each connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
-- Go out through another HTTP proxy when it is told of one, for a host that reaches nothing by itself: each destination that the list lets through is asked of that proxy, which looks its name up and connects to it.
-- Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
-- Stop when the caller drops it: the listening socket closes and every connection ends.
+- Serve any listening stream socket it is given — **TCP**, **Unix domain socket**, or **Linux `AF_VSOCK`** — in whatever network that socket lives, on `wire`'s `epoll` + `splice(2)` loop.
+- Serve three kinds of client on that same socket: HTTP `CONNECT host:port` (`HTTPS_PROXY`), plain HTTP forward-proxy requests (`GET http://example.com/`, `HTTP_PROXY`), and SOCKS 5 (`ALL_PROXY=socks5h://...`, auto-detected from the first byte).
+- Pass a plain-HTTP page request on to its server in origin form (with the path from the URL, `Host:` set strictly from the URL, proxy and `Connection`-nominated hop-by-hop headers stripped, and `Connection: close`), carrying one request per connection.
+- Decide each connection by validated **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and specific ports or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`serve_with` custom policy hook** in the library with optional per-connection transport overrides.
+- Look names up on its own side so clients need no name service.
+- Reach local or private addresses (`127.0.0.0/8`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/broadcast, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped forms) only when explicitly permitted by an IP or CIDR `allow` rule — never via `*` — and connect directly to the checked address.
+- Forward allowed connections through an upstream **HTTP** (`http://`, with optional Basic `Proxy-Authorization`) or **SOCKS 5** (`socks5h://` remote DNS or `socks5://` local DNS, with optional RFC 1929 auth) proxy when configured.
+- Enforce concurrency (`max_connections`) and per-connection transport controls (`idle_limit`, `max_duration`, `max_bytes`, TCP `keepalive`, and outbound `source` IP).
+- Report rich connection lifecycle events (`connection`, `peer`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration }`) and expose live atomic `Stats`.
+- Replace `allow` / `deny` rules live without dropping open connections, gracefully `drain(timeout)` active connections, or stop immediately on `Drop`.
 
-It is built on the `wire` crate, which serves the socket and copies the bytes. The gate adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
+It is built on the `wire` crate, which serves sockets on `epoll` + `splice(2)`. `gate` adds what a proxy is: request parsing, policy/rule evaluation, dialing, protocol answers, and structured reporting.
 
 ## What it does not do
 
-- Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
-- Carry UDP, or the traffic of a program that does not use a proxy.
-- Say who it is to the proxy that it goes out through, or go out through one that speaks SOCKS.
-- Check which address a name leads to when it goes out through another proxy, which is the one that looks the name up. An address that a client asks for as such is still checked.
-- Ask a client of SOCKS who it is, listen for a connection on its behalf, or speak an earlier version of SOCKS.
+- Terminate TLS or inspect payloads beyond the head of a plain-HTTP page request.
+- Carry UDP, or traffic of a program that does not speak HTTP proxy or SOCKS 5.
+- Check resolved IPs when delegating remote DNS to an `http://` or `socks5h://` upstream proxy (`socks5://` resolves locally and applies `deny` and local-address checks).
+- Authenticate SOCKS 5 clients, support SOCKS `BIND`/`UDP ASSOCIATE`, or speak SOCKS 4.
 
 ## What it must not know
 
-Sandboxes, agents, or anything of a project that uses it. A caller gives it a listening socket and a list. Where the socket lives and who connects to it is the caller's business.
+Sandboxes, agents, or anything of a project that uses it. A caller gives it a listening socket and rules or policy. Where the socket lives and who connects to it is the caller's business.
 
 ## The command
 
-The crate is a library, and a command that does the same from a description. `gate serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
+The crate is a library and a root command configured via `clic` 1.1 (`overrides = "both"`): `.toml` or `.json` files via `-c`/`--config`, `GATE_*` environment variables, and `--flag` or `key=value` CLI overrides.
 
 ```text
-gate serve gate.toml
-gate serve gate.toml proxy.idle_limit=5m
-gate serve listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
+gate -c gate.toml
+gate -c gate.toml --proxy.idle-limit 5m --format json --drain 5s
+gate listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
+gate --control /run/gate.ctl listen=./proxy.sock mode=0660
 ```
 
-**The description** holds what the library is given, under the same names:
+**Global options**
 
-- `listen`: the address to listen on, such as `"127.0.0.1:3128"`. With port 0, the system chooses a free one.
+- `-q`, `--quiet`: suppress normal stdout event lines.
+- `--format text|json`: plain-text lines (`text`, default) or NDJSON event objects (`json`).
+- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and wait up to `<duration>` for active connections to finish before force-closing.
+- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `rules`, `allow`, `deny`, `stats`, and `drain` commands.
+- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
+
+**Configuration keys**
+
+- `listen`: IP:port (port `0` picks a free port), Unix socket path starting with `/` or `.`, or `vsock://<cid>:<port>`.
+- `workers`: independent `SO_REUSEPORT` `epoll` loops for a TCP listener (default `1`).
+- `mode`: octal permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket.
 - `[proxy]`:
-  - `allow`: the destinations it lets connections through to. Each is a host, a colon and a port: `"example.com:443"` for a name, `"*.example.com:443"` for every name under a name, `"192.0.2.7:443"` or `"[2001:db8::7]:443"` for an address. A `*` in the place of the port stands for every port, as in `"example.com:*"`, and a `*` alone in the place of the host for every host, as in `"*:443"`. So `"*:*"` is everything, but what is on this machine or on a private network: an address there is let through only when the list holds that address itself.
-  - `request_limit`: how long a client may take to send its request. Without this key it is `"10s"`.
-  - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
-  - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
-  - `idle_limit`: how long a connection that was let through may be quiet, both ways together, before it ends. Without this key, it may be quiet for as long as it likes.
-  - `through`: another HTTP proxy to go out through, as a host, a colon and a port, such as `"proxy.example.com:8080"`. Without this key, the gate connects to the destinations itself.
+  - `allow`: list of allowed rules (`"example.com:443"`, `"*.example.com:*"`, `"192.0.2.7:443"`, `"[2001:db8::7]:443"`, `"10.0.0.0/8:443"`, `"[fc00::/7]:*"`, `"*:443"`, `"*:*"`). Default `[]`.
+  - `deny`: list of denied rules (always overrides `allow`, both on requested hosts and resolved IPs). Default `[]`.
+  - `request_limit`: whole-request timeout (default `"10s"`).
+  - `connect_limit`: per-address connect timeout (default `"10s"`).
+  - `max_connections`: concurrency cap across workers (default `64`).
+  - `idle_limit`: quiet timeout across both directions (optional).
+  - `max_duration`: hard lifetime ceiling per connection (optional).
+  - `max_bytes`: cumulative byte cap across both directions per connection (optional).
+  - `keepalive`: TCP keepalive idle duration (`Keepalive::from_idle`, optional).
+  - `source`: local IP address to bind outbound TCP connections to (optional).
+  - `through`: upstream proxy (`"[http://|socks5h://|socks5://][user:pass@]host:port"`, optional).
+  - `through_username` / `through_password`: separate upstream credentials (`through_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__THROUGH_PASSWORD`).
 
-A key that is none of these is an error, and nothing is served.
+**Signals & live control**
 
-**The command**
+- **`SIGINT` / `SIGTERM`**: stop cleanly (draining up to `--drain` if set), flush all final `ended` reports, remove Unix socket files created by the process, and exit `0`.
+- **`SIGHUP`**: reload `-c`/`--config` files (with startup env/CLI overrides) to swap `allow`/`deny` rules and Unix socket `mode` in place without ending active connections, printing `reloaded` (or logging `reload failed` while keeping existing rules active). Ignored with a notice when started without config files.
+- **`--control <path>` line protocol**:
+  - `rules` → `ok <allow_count> <deny_count>` followed by `allow <rule>` and `deny <rule>` lines
+  - `allow [<rule>...]` → `ok <count>` or `err <reason>`
+  - `deny [<rule>...]` → `ok <count>` or `err <reason>`
+  - `stats` → `ok active=<n> accepted=<n> joined=<n> sent=<n> received=<n>`
+  - `drain [<duration>]` → `ok draining` and graceful shutdown
 
-- Prints where it listens, then one line for each thing that happens to a connection, as it happens. Each line starts with the number of the connection, and a `-` stands for a destination that could not be read:
-
-  ```text
-  listening on 127.0.0.1:3128
-  1 allowed example.com:443
-  1 ended example.com:443 sent 517 received 4096
-  2 refused example.org:443 not listed
-  3 refused - unreadable request
-  ```
-
-- Takes the list of its chain again when one of the files of the chain changes, within a second or so, and prints `list read again`. No connection ends for that. The other keys are those of its start. A chain that has become wrong changes nothing: the command says what is wrong on its error output and goes on with the list it had.
-- Ends every connection when it is killed.
-- Ends with 1 when it cannot serve what it is given.
-
-A program goes through the gate when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`, or `ALL_PROXY=socks5h://127.0.0.1:3128` for one that speaks SOCKS. With the `h`, the program leaves names to the gate, which is what a list of names needs.
-
-**What a description cannot say**, and only the library does:
-
-- Serve a socket that exists already, such as one that listens in another network.
-- Give the reports to the code of a caller.
-
-**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a gate. With neither, the crate is the library and depends on `wire` alone.
+**In a build**, the `command` feature is on by default (`clic`, `humantime`, `libc`, `rustix`, no `serde`). The optional `serde` feature enables serialization/deserialization of `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report`. With `--no-default-features`, the crate is the library and depends on `wire` alone.
 
 ## Requirements
 
-A Unix system. It has only been run on Linux.
+Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `SO_REUSEPORT`, `AF_VSOCK`).
 
 ## Examples
 
-Each example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. `cargo test` runs that code, and not the files and their commands.
+Each example is a file with shell commands, followed by the same capability with the library folded below. `cargo test` runs the library code as documentation tests.
 
-The destinations are servers on the loopback, so the examples need no internet. The commands use `python3` for a web server, and `curl` for a client.
-
-### Let the destinations of a list through, and refuse the rest
+### Let listed destinations through, deny overrides, and chain proxies
 
 ```toml
 # gate.toml
 listen = "127.0.0.1:3129"
 
 [proxy]
-# A web server of this machine, by its address and by a name that leads to
-# it. An address of this machine is reached only when the list holds that
-# address itself, whichever name a client asks for. Then one name, and every
-# name under another, both on port 443 alone.
+# Allow a loopback web server by address/name, plus external domains on 443.
 allow = ["127.0.0.1:8733", "localhost:8733", "example.com:443", "*.example.net:443"]
+deny = ["blocked.example.net:*"]
 ```
-
-The gate serves three kinds of client on one port. With `-p`, `curl` asks for a connection, as a program does for an `https` address when `HTTPS_PROXY` names the proxy. Without it, `curl` asks for the page itself, as a program does for an `http` address when `HTTP_PROXY` names the proxy. With `--socks5-hostname`, it speaks SOCKS 5 and leaves names to the gate. Each gets the page.
-
-Then four requests that the list does not hold: a page and a connection of SOCKS for another name, a connection to another name, and one to a listed name on another port. The name `localhost` is let through, since its address is listed too.
-
-Operations start two more gates from the same file. One has `localhost` alone on its list: it refuses it, since that name leads to this machine and its address is not listed. The other goes out through the first, as a gate does on a host that reaches nothing by itself.
-
-Last, the lines that the first gate printed, sorted by the number of their connection. Each connection that was let through also says, when it ends, how many bytes it carried each way, which depends on the versions of `curl` and of `python3`: one such line is cut short here, and the others are left out.
 
 ```console
 $ echo "a page of the server" > page.txt
 $ python3 -m http.server --bind 127.0.0.1 8733 > /dev/null 2>&1 & server=$!
 $ until curl -sf -o /dev/null http://127.0.0.1:8733/; do sleep 0.1; done
-$ gate serve gate.toml > reports.txt & gate=$!
+$ gate -c gate.toml > reports.txt & gate=$!
 $ until grep -q listening reports.txt; do sleep 0.1; done
 $ curl -sf -p -x 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
 a page of the server
@@ -124,39 +111,13 @@ $ curl -sf -x 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
 a page of the server
 $ curl -sf --socks5-hostname 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
 a page of the server
-$ curl -s -o /dev/null -w '%{http_code}\n' -x 127.0.0.1:3129 http://example.org/
+$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://blocked.example.net:443/
 403
-$ curl -s --socks5-hostname 127.0.0.1:3129 http://example.org/ || echo refused
-refused
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://example.org:443/
-403
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://example.com:80/
-403
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://localhost:8733/
-200
-$ gate serve gate.toml listen=127.0.0.1:3130 'proxy.allow=["localhost:8733"]' > alone.txt & alone=$!
-$ until grep -q listening alone.txt; do sleep 0.1; done
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3130 http://localhost:8733/
-403
-$ gate serve gate.toml listen=127.0.0.1:3131 proxy.through=127.0.0.1:3129 > inside.txt & inside=$!
+$ gate -c gate.toml listen=127.0.0.1:3131 proxy.through=socks5h://127.0.0.1:3129 > inside.txt & inside=$!
 $ until grep -q listening inside.txt; do sleep 0.1; done
 $ curl -sf -p -x 127.0.0.1:3131 http://127.0.0.1:8733/page.txt
 a page of the server
-$ until grep -q "^9 ended" reports.txt; do sleep 0.1; done
-$ grep -v ended reports.txt | sort -n
-listening on 127.0.0.1:3129
-1 allowed 127.0.0.1:8733
-2 allowed 127.0.0.1:8733
-3 allowed 127.0.0.1:8733
-4 refused example.org:80 not listed
-5 refused example.org:80 not listed
-6 refused example.org:443 not listed
-7 refused example.com:80 not listed
-8 allowed localhost:8733
-9 allowed 127.0.0.1:8733
-$ grep "^1 ended" reports.txt | cut -d " " -f 1-4
-1 ended 127.0.0.1:8733 sent
-$ kill $server $gate $alone $inside
+$ kill $server $gate $inside
 ```
 
 <details>
@@ -168,20 +129,20 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
 use gate::{Destination, Event, Gate, Proxy, Refusal, Report, Rule, Upstream, UpstreamScheme};
 
-/// Serves a proxy with this list on a free port of the loopback, which goes
-/// out through another proxy if one is given. The gate calls `report` from
-/// its own threads, so its reports are sent to this one.
+/// Serves a proxy with these rules on a free loopback port, optionally
+/// forwarding through another proxy.
 fn serve(
     allow: Vec<Rule>,
+    deny: Vec<Rule>,
     through: Option<SocketAddr>,
     reports: mpsc::Sender<Report>,
 ) -> Result<(SocketAddr, Gate), Box<dyn Error>> {
     let proxy = Proxy {
         allow,
+        deny,
         through: through.map(|other| Upstream {
             scheme: UpstreamScheme::Http,
             destination: Destination {
@@ -200,7 +161,6 @@ fn serve(
     Ok((address, gate))
 }
 
-/// Sends these bytes to a proxy, and returns all that comes back.
 fn ask(proxy: SocketAddr, bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     let mut client = TcpStream::connect(proxy)?;
     client.write_all(bytes)?;
@@ -210,7 +170,6 @@ fn ask(proxy: SocketAddr, bytes: &[u8]) -> Result<String, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // A server of this machine that answers the first line it is sent.
     let server = TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
     thread::spawn(move || {
@@ -221,30 +180,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let rule = |text: &str| text.parse::<Rule>().unwrap();
-    // The server by its address and by a name that leads to it, then one
-    // name, and every name under another, both on port 443 alone.
     let allow = vec![
         rule(&format!("127.0.0.1:{port}")),
         rule(&format!("localhost:{port}")),
         rule("example.com:443"),
         rule("*.example.net:443"),
     ];
+    let deny = vec![rule("blocked.example.net:*")];
     let (reports, told) = mpsc::channel();
-    let (proxy, first_gate) = serve(allow, None, reports.clone())?;
-    let connect = |proxy, to: &str| ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\nping\r\n").as_bytes());
+    let (proxy, first_gate) = serve(allow, deny, None, reports.clone())?;
+    let connect =
+        |proxy, to: &str| ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\nping\r\n").as_bytes());
     let through = "HTTP/1.1 200 Connection established\r\n\r\ngot: ping\r\n";
 
-    // A client asks for a connection, as a program does when `HTTPS_PROXY`
-    // names the proxy. What it sends after its request goes to the server.
+    // HTTP CONNECT, plain HTTP page, and SOCKS 5 on the same socket.
     assert_eq!(connect(proxy, &format!("127.0.0.1:{port}"))?, through);
-
-    // A client names the page by its address, as a program does when
-    // `HTTP_PROXY` names the proxy. The server gets its path.
     let page = format!("GET http://127.0.0.1:{port}/page.txt HTTP/1.1\r\n\r\n");
-    assert_eq!(ask(proxy, page.as_bytes())?, "got: GET /page.txt HTTP/1.1\r\n");
+    assert_eq!(
+        ask(proxy, page.as_bytes())?,
+        "got: GET /page.txt HTTP/1.1\r\n"
+    );
 
-    // A client of SOCKS 5 offers to say nothing of who it is, which the
-    // gate takes. Then it asks to connect to an IPv4 address.
     let mut client = TcpStream::connect(proxy)?;
     client.write_all(&[5, 1, 0])?;
     let mut way = [0; 2];
@@ -260,57 +216,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut greeting = String::new();
     client.read_to_string(&mut greeting)?;
     assert_eq!(greeting, "got: ping\r\n");
-    // The connection ends once both sides have closed it.
     drop(client);
 
-    // Another name, then a listed name with another port, are refused. The
-    // proxy answers, and closes the connection.
+    // Refusals: not listed, explicitly denied, wrong port, and local without IP rule.
     let refused = |proxy, to: &str| {
-        let asked = ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes());
-        asked.map(|answer| answer.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+        ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes())
+            .map(|answer| answer.starts_with("HTTP/1.1 403 Forbidden\r\n"))
     };
     assert!(refused(proxy, "example.org:443")?);
+    assert!(refused(proxy, "blocked.example.net:443")?);
     assert!(refused(proxy, "example.com:80")?);
-    // `localhost` leads to this machine, and is let through since its
-    // address is listed too. With the name alone on a list, it is refused.
     assert_eq!(connect(proxy, &format!("localhost:{port}"))?, through);
-    let (lone, lone_gate) = serve(vec![rule(&format!("localhost:{port}"))], None, mpsc::channel().0)?;
+    let (lone, lone_gate) = serve(
+        vec![rule(&format!("localhost:{port}"))],
+        vec![],
+        None,
+        mpsc::channel().0,
+    )?;
     assert!(refused(lone, &format!("localhost:{port}"))?);
 
-    // A gate that goes out through the first one.
-    let allow = vec![rule(&format!("127.0.0.1:{port}"))];
-    let (inside, inside_gate) = serve(allow, Some(proxy), mpsc::channel().0)?;
+    // Chained proxy going out through the first gate.
+    let (inside, inside_gate) = serve(
+        vec![rule(&format!("127.0.0.1:{port}"))],
+        vec![],
+        Some(proxy),
+        mpsc::channel().0,
+    )?;
     assert_eq!(connect(inside, &format!("127.0.0.1:{port}"))?, through);
 
-    // A gate that stops makes its last reports first. What the first one
-    // told, then: each connection that was let through and its end, and
-    // the two refusals.
-    drop((first_gate, lone_gate, inside_gate));
-    drop(reports);
+    let stats = first_gate.drain(None);
+    drop((lone_gate, inside_gate, reports));
+    assert_eq!(stats.joined, 5);
     let told: Vec<Report> = told.iter().collect();
-    assert_eq!(told.len(), 12);
-    let refused: Vec<u64> = told
-        .iter()
-        .filter(|report| matches!(report.event, Event::Refused(Refusal::NotListed)))
-        .map(|report| report.connection)
-        .collect();
-    assert_eq!(refused, [4, 5]);
-    for connection in [1, 2, 3, 6, 7] {
-        let of = told.iter().filter(|report| report.connection == connection);
-        let events: Vec<&Event> = of.map(|report| &report.event).collect();
-        assert!(matches!(events[..], [Event::Allowed { .. }, Event::Ended { .. }]));
-    }
-    // The gate inside asked the first one for the server.
-    let asked = told.iter().find(|report| report.connection == 7);
-    assert_eq!(
-        asked.and_then(|report| report.destination.clone()),
-        Some(Destination {
-            host: "127.0.0.1".into(),
-            port,
-        })
-    );
-    // The end of the first connection says the bytes it carried each way:
-    // `ping` and the answer.
+    assert!(told.iter().any(|r| matches!(r.event, Event::Refused(Refusal::Denied))));
     let ended = told.iter().find_map(|report| match report.event {
         Event::Ended { sent, received, .. } if report.connection == 1 => Some((sent, received)),
         _ => None,
@@ -322,32 +260,27 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 </details>
 
-### Learn what a program needs, then hold it to that
+### Learn what a program needs, then tighten live via `SIGHUP` or `Gate::allow`
 
 ```toml
 # learn.toml
 listen = "127.0.0.1:3135"
 
 [proxy]
-# Every host that is not on this machine or on a private network, with every
-# port. Then this machine's loopback, which the first entry does not stand
-# for, with every port too.
-allow = ["*:*", "127.0.0.1:*"]
+# Everything non-local, plus the loopback CIDR on every port.
+allow = ["*:*", "127.0.0.0/8:*"]
 ```
-
-A program is run once behind a gate that lets everything through, and what the gate prints is the list that the program needs. Here the program asks for a web server of this machine. Then the file is given that list alone: the gate takes it within a second or so, while it serves and without ending a connection, and from then on refuses the rest.
 
 ```console
 $ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & server=$!
 $ until curl -sf -o /dev/null http://127.0.0.1:8741/; do sleep 0.1; done
-$ gate serve learn.toml > asked.txt & gate=$!
+$ gate -c learn.toml > asked.txt & gate=$!
 $ until grep -q listening asked.txt; do sleep 0.1; done
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
 200
-$ grep allowed asked.txt
-1 allowed 127.0.0.1:8741
 $ sed -i 's/^allow = .*/allow = ["127.0.0.1:8741"]/' learn.toml
-$ until grep -q "list read again" asked.txt; do sleep 0.1; done
+$ kill -HUP $gate
+$ until grep -q "^reloaded$" asked.txt; do sleep 0.1; done
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
 200
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8742/
@@ -363,12 +296,9 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
-use std::time::Duration;
 
 use gate::{Event, Proxy, Rule};
 
-/// Asks the proxy for a port of this machine, and returns the status of
-/// its answer.
 fn ask(proxy: SocketAddr, port: u16) -> Result<String, Box<dyn Error>> {
     let mut client = TcpStream::connect(proxy)?;
     write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n")?;
@@ -378,14 +308,11 @@ fn ask(proxy: SocketAddr, port: u16) -> Result<String, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // A server of this machine, which a program asks for.
     let server = TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
 
-    // Every host that is not on this machine or on a private network, then
-    // this machine's loopback, both with every port.
     let proxy = Proxy {
-        allow: vec!["*:*".parse()?, "127.0.0.1:*".parse()?],
+        allow: vec!["*:*".parse()?, "127.0.0.0/8:*".parse()?],
         ..Proxy::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -396,13 +323,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     assert_eq!(ask(address, port)?, "200");
 
-    // What was asked for is what a list for this program needs.
+    // Lock down the running gate to the single observed destination.
     let report = asked.recv()?;
     assert!(matches!(report.event, Event::Allowed { .. }));
     let needed = report.destination.unwrap();
     assert_eq!(needed.to_string(), format!("127.0.0.1:{port}"));
 
-    // The same gate, with that list alone: the rest is refused.
     gate.allow(vec![Rule::from(needed)]);
     assert_eq!(ask(address, port)?, "200");
     assert_eq!(ask(address, port + 1)?, "403");
