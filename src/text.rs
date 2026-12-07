@@ -3,7 +3,7 @@
 //! `[2001:db8::7]:443`.
 
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::{Destination, EVERY_PORT};
@@ -34,13 +34,49 @@ pub(crate) fn host_and_port(text: &str) -> Option<(Host<'_>, u16)> {
     Some((host, port))
 }
 
-/// A name or an IPv4 address in lower case and without a final dot, or
-/// `None` when `host` holds anything that neither is written with.
+/// A name or a canonical IPv4 address in lower case and without a final dot, or
+/// `None` when `host` holds invalid characters, empty labels, or a non-canonical
+/// numeric IPv4 notation (such as `127.1`, `0177.0.0.1`, `0x7f000001`, or
+/// `2130706433`).
 pub(crate) fn name(host: &str) -> Option<String> {
     let host = host.strip_suffix('.').unwrap_or(host);
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
-    let named = !host.is_empty() && host.len() <= 253 && host.bytes().all(plain);
-    named.then(|| host.to_ascii_lowercase())
+    let named = !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(plain)
+        && host.split('.').all(|label| !label.is_empty());
+    if !named {
+        return None;
+    }
+    if host.parse::<Ipv4Addr>().is_err() && is_legacy_ipv4(host) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Whether `host` uses a legacy `inet_aton`-style IPv4 representation (1 to 4
+/// dot-separated decimal, octal, or hexadecimal integer labels).
+fn is_legacy_ipv4(host: &str) -> bool {
+    let mut count = 0usize;
+    for label in host.split('.') {
+        count += 1;
+        if count > 4 || !is_c_integer(label) {
+            return false;
+        }
+    }
+    count >= 1
+}
+
+/// Whether `label` is a C-style non-negative integer (decimal, leading-zero
+/// numeric/octal, or `0x`/`0X`-prefixed hexadecimal).
+fn is_c_integer(label: &str) -> bool {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A text that is not a destination.
@@ -160,6 +196,33 @@ mod tests {
         ];
         for text in texts {
             assert!(text.parse::<Destination>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn name_rejects_legacy_ipv4_and_empty_labels() {
+        for valid in [
+            "example.com",
+            "Example.COM.",
+            "my_service",
+            "127.0.0.1",
+            "0.0.0.0",
+        ] {
+            assert!(name(valid).is_some(), "{valid}");
+        }
+        for invalid in [
+            "127.1",
+            "127.0.1",
+            "0177.0.0.1",
+            "0127.0.0.1",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "2130706433",
+            ".example.com",
+            "a..b.example.com",
+            "example.com..",
+        ] {
+            assert!(name(invalid).is_none(), "{invalid}");
         }
     }
 }
