@@ -24,20 +24,32 @@ const NO_WAY: u8 = 0xff;
 /// connect.
 const CONNECT: u8 = 1;
 
+/// Failure while reading a SOCKS 5 handshake or request.
+pub(crate) struct ReadError {
+    pub refusal: Refusal,
+    /// `true` when the client has already been answered (for example with
+    /// `[5, 0xff]` for no acceptable authentication method) and must be closed
+    /// without sending a second reply.
+    pub answered: bool,
+}
+
 /// Reads what a client opens its connection with, up to `deadline`: the
 /// ways it offers to say who it is, then its request. Returns the
 /// destination it asks to connect to.
 ///
 /// Nothing after the request is taken from the connection, so whatever the
 /// client sends next goes to the destination.
-pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Destination, Refusal> {
-    let unreadable = || Refusal::Unreadable;
+pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Destination, ReadError> {
+    let unreadable = || ReadError {
+        refusal: Refusal::Unreadable,
+        answered: false,
+    };
     let mut take = |bytes: &mut [u8]| take(client, bytes, deadline).ok_or_else(unreadable);
 
     let [version, offered] = array(&mut take)?;
     let mut ways = vec![0; offered.into()];
     take(&mut ways)?;
-    let way = if ways.contains(&NOBODY) {
+    let way = if version == VERSION && ways.contains(&NOBODY) {
         NOBODY
     } else {
         NO_WAY
@@ -46,7 +58,10 @@ pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Destination,
         .write_all(&[VERSION, way])
         .map_err(|_| unreadable())?;
     if version != VERSION || way == NO_WAY {
-        return Err(unreadable());
+        return Err(ReadError {
+            refusal: Refusal::Unreadable,
+            answered: true,
+        });
     }
 
     let [version, asked, _reserved, kind] = array(&mut take)?;
@@ -69,7 +84,10 @@ pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Destination,
         return Err(unreadable());
     }
     if asked != CONNECT {
-        return Err(Refusal::NotATunnel);
+        return Err(ReadError {
+            refusal: Refusal::NotATunnel,
+            answered: false,
+        });
     }
     Ok(Destination { host, port })
 }
@@ -96,8 +114,8 @@ pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
 
 /// Reads exactly as many bytes as an array holds.
 fn array<const N: usize>(
-    take: &mut impl FnMut(&mut [u8]) -> Result<(), Refusal>,
-) -> Result<[u8; N], Refusal> {
+    take: &mut impl FnMut(&mut [u8]) -> Result<(), ReadError>,
+) -> Result<[u8; N], ReadError> {
     let mut bytes = [0; N];
     take(&mut bytes)?;
     Ok(bytes)
