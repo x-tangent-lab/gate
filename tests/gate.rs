@@ -438,8 +438,11 @@ fn a_client_of_socks_is_served_on_the_same_socket_and_by_the_same_list() {
     // To listen for a connection is not what this proxy does.
     let asked = socks_request(2, "127.0.0.1", port);
     assert_eq!(socks(&case, &[0], &asked).2, opened(7));
-    // A client that only offers a password is told that no way is taken.
-    assert_eq!(socks(&case, &[2], &[]).1, [5, 0xff]);
+    // A client that only offers a password is told that no way is taken, and
+    // closed immediately without a trailing reply (RFC 1928 §3).
+    let (_, way, answer) = socks(&case, &[2], &[]);
+    assert_eq!(way, [5, 0xff]);
+    assert!(answer.is_empty(), "{answer:?}");
 }
 
 /// A gate that goes out through another proxy asks that proxy for each
@@ -523,6 +526,45 @@ fn refuses_a_request_that_does_not_end() {
         case.report().event,
         Event::Refused(Refusal::Unreadable)
     ));
+
+    // Exactly 8192 bytes including `\r\n\r\n` is read (and refused as not listed),
+    // while 8193 bytes ending in `\r\n\r\n` exceeds the limit and gets 400.
+    let prefix = "CONNECT example.com:443 HTTP/1.1\r\nX-Pad: ";
+    let suffix = "\r\n\r\n";
+    let exact = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(8192 - prefix.len() - suffix.len())
+    );
+    assert_eq!(exact.len(), 8192);
+    assert_eq!(case.request(&exact).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::NotListed)
+    ));
+
+    let over = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(8193 - prefix.len() - suffix.len())
+    );
+    assert_eq!(over.len(), 8193);
+    assert_eq!(case.request(&over).1, 400);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Unreadable)
+    ));
+}
+
+#[test]
+fn rejects_legacy_ipv4_notations_even_with_wildcard_list() {
+    let case = Case::new(&[("*", gate::EVERY_PORT)]);
+    for host in ["127.1", "0177.0.0.1", "0x7f000001", "2130706433"] {
+        let (_client, status) = case.ask(host, 80);
+        assert_eq!(status, 400, "{host}");
+        assert!(matches!(
+            case.report().event,
+            Event::Refused(Refusal::Unreadable)
+        ));
+    }
 }
 
 #[test]
