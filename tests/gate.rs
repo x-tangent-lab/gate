@@ -10,7 +10,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gate::{Destination, Event, Gate, Proxy, Refusal, Report};
+use gate::{
+    Credentials, Decision, Destination, Event, Gate, Overrides, Protocol, Proxy, Refusal, Report,
+    Rule, Upstream, UpstreamScheme,
+};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -83,14 +86,25 @@ impl Case {
     }
 }
 
+/// Parses a `(host, port)` pair (with `0` for `*`) into a [`Rule`].
+fn rule(host: &str, port: u16) -> Rule {
+    let port_text = if port == gate::EVERY_PORT {
+        "*".to_string()
+    } else {
+        port.to_string()
+    };
+    let text = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port_text}")
+    } else {
+        format!("{host}:{port_text}")
+    };
+    text.parse().unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
 /// A proxy with this list, and limits that no test reaches by accident.
 fn proxy(allow: &[(&str, u16)]) -> Proxy {
-    let entry = |(host, port): &(&str, u16)| Destination {
-        host: (*host).into(),
-        port: *port,
-    };
     Proxy {
-        allow: allow.iter().map(entry).collect(),
+        allow: allow.iter().map(|(h, p)| rule(h, *p)).collect(),
         request_limit: PATIENCE,
         connect_limit: PATIENCE,
         ..Proxy::default()
@@ -243,10 +257,7 @@ fn a_new_list_judges_what_is_asked_after_it_and_ends_nothing() {
     let mut before = case.open(first);
     assert_eq!(case.ask("127.0.0.1", second).1, 403);
 
-    case.gate.allow(vec![Destination {
-        host: "127.0.0.1".into(),
-        port: second,
-    }]);
+    case.gate.allow(vec![rule("127.0.0.1", second)]);
     assert_eq!(case.ask("127.0.0.1", first).1, 403);
     let mut after = case.open(second);
     for client in [&mut before, &mut after] {
@@ -267,7 +278,7 @@ fn a_connection_that_is_quiet_for_too_long_ends() {
     };
     let case = Case::start(LOOPBACK, quiet);
     let client = case.open(port);
-    assert!(matches!(case.report().event, Event::Allowed));
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
     let started = Instant::now();
     let ended = case.report().event;
     assert!(
@@ -275,7 +286,8 @@ fn a_connection_that_is_quiet_for_too_long_ends() {
             ended,
             Event::Ended {
                 sent: 0,
-                received: 0
+                received: 0,
+                ..
             }
         ),
         "{ended:?}"
@@ -326,7 +338,8 @@ fn a_request_for_a_page_goes_on_to_its_server_which_answers_it() {
         )
     );
     let report = case.report();
-    assert!(matches!(report.event, Event::Allowed));
+    assert!(matches!(report.event, Event::Allowed { .. }));
+    assert_eq!(report.protocol, Some(Protocol::Http));
     assert_eq!(
         report.destination.unwrap().to_string(),
         format!("127.0.0.1:{port}")
@@ -399,7 +412,8 @@ fn a_client_of_socks_is_served_on_the_same_socket_and_by_the_same_list() {
     client.write_all(b"ping").unwrap();
     assert_eq!(read_as_many(&client, "PING"), "PING");
     let report = case.report();
-    assert!(matches!(report.event, Event::Allowed));
+    assert!(matches!(report.event, Event::Allowed { .. }));
+    assert_eq!(report.protocol, Some(Protocol::Socks5));
     assert_eq!(
         report.destination.unwrap().to_string(),
         format!("127.0.0.1:{port}")
@@ -466,9 +480,13 @@ fn a_gate_goes_out_through_another_proxy() {
     // The other proxy is a gate too, with a list of its own.
     let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
     let inner = Proxy {
-        through: Some(Destination {
-            host: "127.0.0.1".into(),
-            port: outer.address.port(),
+        through: Some(Upstream {
+            scheme: UpstreamScheme::Http,
+            destination: Destination {
+                host: "127.0.0.1".into(),
+                port: outer.address.port(),
+            },
+            credentials: None,
         }),
         ..proxy(&[
             ("127.0.0.1", port),
@@ -479,13 +497,19 @@ fn a_gate_goes_out_through_another_proxy() {
     let inner = Case::start(LOOPBACK, inner);
     let asked_of_outer = |outer: &Case| {
         let report = outer.report();
-        assert!(matches!(report.event, Event::Allowed | Event::Refused(_)));
+        assert!(matches!(
+            report.event,
+            Event::Allowed { .. } | Event::Refused(_)
+        ));
         report.destination.unwrap().to_string()
     };
 
     // A connection goes through both, and carries bytes both ways.
     let mut client = inner.open(port);
-    assert!(matches!(inner.report().event, Event::Allowed));
+    assert!(matches!(
+        inner.report().event,
+        Event::Allowed { resolved: None }
+    ));
     assert_eq!(asked_of_outer(&outer), format!("127.0.0.1:{port}"));
     client.write_all(b"ping").unwrap();
     assert_eq!(read_as_many(&client, "PING"), "PING");
@@ -615,7 +639,14 @@ fn reports_what_each_connection_asked_for_and_carried() {
     let mut client = case.open(port);
     let report = case.report();
     assert_eq!((report.connection, &report.destination), (2, &asked));
-    assert!(matches!(report.event, Event::Allowed));
+    assert_eq!(report.protocol, Some(Protocol::HttpConnect));
+    assert!(report.peer.is_some());
+    assert!(matches!(
+        report.event,
+        Event::Allowed {
+            resolved: Some(ip)
+        } if ip == "127.0.0.1".parse::<IpAddr>().unwrap()
+    ));
 
     client.write_all(b"ping!").unwrap();
     assert_eq!(read_as_many(&client, "PING!"), "PING!");
@@ -624,10 +655,16 @@ fn reports_what_each_connection_asked_for_and_carried() {
     assert_eq!(read_all(&client), "PING");
     let report = case.report();
     assert_eq!((report.connection, &report.destination), (2, &asked));
-    let Event::Ended { sent, received } = report.event else {
+    let Event::Ended {
+        sent,
+        received,
+        duration,
+    } = report.event
+    else {
         panic!("the connection has not ended");
     };
     assert_eq!((sent, received), (9, 9));
+    assert!(duration < PATIENCE);
 }
 
 #[test]
@@ -637,7 +674,7 @@ fn dropping_it_makes_the_last_reports_before_it_returns() {
     let (port, _) = destination(move |_connection| released.recv());
     let case = Case::new(&[("127.0.0.1", port)]);
     let _client = case.open(port);
-    assert!(matches!(case.report().event, Event::Allowed));
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
 
     let Case { reports, gate, .. } = case;
     drop(gate);
@@ -728,7 +765,7 @@ fn serves_http_and_socks_over_a_unix_socket_listener() {
     assert_eq!(stats.received, 7);
     assert!(matches!(
         reports.recv_timeout(PATIENCE).unwrap().event,
-        Event::Allowed
+        Event::Allowed { .. }
     ));
 }
 
@@ -743,11 +780,11 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     };
     let case = Case::start(LOOPBACK, capped);
     let mut client = case.open(port);
-    assert!(matches!(case.report().event, Event::Allowed));
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
     client.write_all(b"abcdefghij").unwrap();
     let got = read_all(&client);
     assert!(got.len() <= 8, "{got:?}");
-    let Event::Ended { sent, received } = case.report().event else {
+    let Event::Ended { sent, received, .. } = case.report().event else {
         panic!("expected Ended");
     };
     assert!(sent + received <= 8, "sent={sent} received={received}");
@@ -760,7 +797,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     };
     let case = Case::start(LOOPBACK, timed);
     let client = case.open(port);
-    assert!(matches!(case.report().event, Event::Allowed));
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
     let started = Instant::now();
     let mut writer = client.try_clone().unwrap();
     let ticker = thread::spawn(move || {
@@ -780,7 +817,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     let (port, _) = destination(shout);
     let case = Case::new(&[("127.0.0.1", port)]);
     let mut client = case.open(port);
-    assert!(matches!(case.report().event, Event::Allowed));
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
     assert_eq!(case.gate.stats().active, 1);
 
     let Case {
@@ -805,7 +842,298 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
         reports.into_inner().unwrap().try_recv().map(|r| r.event),
         Ok(Event::Ended {
             sent: 3,
-            received: 3
+            received: 3,
+            ..
         })
     ));
+}
+
+#[test]
+fn enforces_cidr_allow_and_deny_override_including_post_dns() {
+    let (allowed_port, _) = destination(shout);
+    let (denied_port, _) = destination(shout);
+    let case = Case::start(
+        LOOPBACK,
+        Proxy {
+            allow: vec![
+                "127.0.0.0/8:*".parse().unwrap(),
+                format!("localhost:{denied_port}").parse().unwrap(),
+            ],
+            deny: vec![format!("127.0.0.1:{denied_port}").parse().unwrap()],
+            request_limit: PATIENCE,
+            connect_limit: PATIENCE,
+            ..Proxy::default()
+        },
+    );
+
+    // Allowed by 127.0.0.0/8:* CIDR.
+    let mut client = case.open(allowed_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    client.write_all(b"hi").unwrap();
+    assert_eq!(read_as_many(&client, "HI"), "HI");
+    drop(client);
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+
+    // Explicitly denied by IP rule even though 127.0.0.0/8:* allows it.
+    assert_eq!(case.ask("127.0.0.1", denied_port).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Denied)
+    ));
+
+    // Requested by allowed name `localhost`, but resolves to denied 127.0.0.1 -> Refusal::Denied.
+    assert_eq!(case.ask("localhost", denied_port).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Denied)
+    ));
+
+    // Live deny update and rule inspection.
+    case.gate.deny(vec![]);
+    let (allow_now, deny_now) = case.gate.current_rules();
+    assert_eq!(allow_now.len(), 2);
+    assert!(deny_now.is_empty());
+    let _ = case.open(denied_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+}
+
+#[test]
+fn serve_with_custom_policy_hook_overrides_and_defers() {
+    let (policy_port, _) = destination(shout);
+    let (defer_port, _) = destination(shout);
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, reports) = mpsc::channel();
+    let gate = gate::serve_with(
+        listener,
+        Proxy {
+            allow: vec![rule("127.0.0.1", defer_port)],
+            request_limit: PATIENCE,
+            connect_limit: PATIENCE,
+            ..Proxy::default()
+        },
+        move |req| {
+            assert!(req.peer.is_some());
+            if req.destination.port == policy_port {
+                Decision::AllowWith(Overrides {
+                    max_bytes: Some(4),
+                    ..Overrides::default()
+                })
+            } else if req.destination.port == 9999 {
+                Decision::Refuse(Refusal::Denied)
+            } else {
+                Decision::Defer
+            }
+        },
+        move |report| {
+            let _ = sender.send(report);
+        },
+    )
+    .unwrap();
+
+    let case = Case {
+        address,
+        reports: Mutex::new(reports),
+        gate,
+    };
+
+    // Policy allows `policy_port` (even though not in `proxy.allow`) with a 4-byte cap.
+    let mut client = case.open(policy_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    client.write_all(b"abcdef").unwrap();
+    let _ = read_all(&client);
+    let Event::Ended { sent, received, .. } = case.report().event else {
+        panic!("expected Ended");
+    };
+    assert!(sent + received <= 4, "sent={sent} received={received}");
+
+    // Policy refuses port 9999 with Refusal::Denied.
+    assert_eq!(case.ask("127.0.0.1", 9999).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Denied)
+    ));
+
+    // Policy defers `defer_port` -> allowed by `proxy.allow`.
+    let mut client = case.open(defer_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    client.write_all(b"ok").unwrap();
+    assert_eq!(read_as_many(&client, "OK"), "OK");
+}
+
+#[test]
+fn sends_basic_auth_to_upstream_http_proxy() {
+    let expected_auth = "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n";
+    // Mock upstream HTTP proxy that requires Basic auth for CONNECT and plain HTTP.
+    let upstream_listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let (auth_tx, auth_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in upstream_listener.incoming().flatten().take(2) {
+            let mut stream = stream;
+            let mut buf = Vec::new();
+            let mut b = [0u8];
+            while !buf.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut b).is_err() {
+                    break;
+                }
+                buf.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let has_auth = head.contains(expected_auth);
+            let _ = auth_tx.send(has_auth);
+            if head.starts_with("CONNECT ") {
+                let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nhello");
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage");
+            }
+        }
+    });
+
+    let case = Case::start(
+        LOOPBACK,
+        Proxy {
+            allow: vec!["example.com:*".parse().unwrap()],
+            through: Some(Upstream {
+                scheme: UpstreamScheme::Http,
+                destination: Destination {
+                    host: "127.0.0.1".into(),
+                    port: upstream_port,
+                },
+                credentials: Some(Credentials {
+                    username: "alice".into(),
+                    password: "secret".into(),
+                }),
+            }),
+            request_limit: PATIENCE,
+            connect_limit: PATIENCE,
+            ..Proxy::default()
+        },
+    );
+
+    // 1. CONNECT request
+    let (client, status) = case.ask("example.com", 443);
+    assert_eq!(status, 200);
+    assert_eq!(read_all(&client), "hello");
+    assert!(auth_rx.recv_timeout(PATIENCE).unwrap());
+
+    // 2. Plain HTTP page request
+    let mut client = case.connect();
+    client
+        .write_all(b"GET http://example.com/index HTTP/1.1\r\n\r\n")
+        .unwrap();
+    assert!(read_all(&client).ends_with("page"));
+    assert!(auth_rx.recv_timeout(PATIENCE).unwrap());
+}
+
+#[test]
+fn connects_through_upstream_socks5_and_socks5h_proxies() {
+    // 1. `socks5h://` through another gate (no auth, serves both CONNECT and plain HTTP).
+    let (port, _) = destination(shout);
+    let (page_port, _) = destination(|mut conn| {
+        let mut req = [0u8; 512];
+        let n = conn.read(&mut req).unwrap();
+        let line = req[..n].split(|b| *b == b'\r').next().unwrap();
+        conn.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        conn.write_all(line).unwrap();
+    });
+    let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
+    let inner = Case::start(
+        LOOPBACK,
+        Proxy {
+            allow: vec![rule("127.0.0.1", port), rule("127.0.0.1", page_port)],
+            through: Some(
+                format!("socks5h://127.0.0.1:{}", outer.address.port())
+                    .parse()
+                    .unwrap(),
+            ),
+            request_limit: PATIENCE,
+            connect_limit: PATIENCE,
+            ..Proxy::default()
+        },
+    );
+
+    let mut client = inner.open(port);
+    client.write_all(b"socks").unwrap();
+    assert_eq!(read_as_many(&client, "SOCKS"), "SOCKS");
+    drop(client);
+
+    // Plain HTTP request tunneled through SOCKS 5 upstream reaches origin server with path form.
+    let mut client = inner.connect();
+    write!(
+        client,
+        "GET http://127.0.0.1:{page_port}/via-socks HTTP/1.1\r\n\r\n"
+    )
+    .unwrap();
+    assert_eq!(
+        read_all(&client),
+        "HTTP/1.0 200 OK\r\n\r\nGET /via-socks HTTP/1.1"
+    );
+
+    // 2. `socks5://` with RFC 1929 username/password auth and local DNS resolution.
+    let mock_socks = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let mock_port = mock_socks.local_addr().unwrap().port();
+    let (target_port, _) = destination(shout);
+    thread::spawn(move || {
+        let (mut conn, _) = mock_socks.accept().unwrap();
+        let mut greeting = [0u8; 4];
+        conn.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 2, 0, 2]);
+        // Pick username/password auth (method 2).
+        conn.write_all(&[5, 2]).unwrap();
+        let mut head = [0u8; 2];
+        conn.read_exact(&mut head).unwrap();
+        assert_eq!(head[0], 1);
+        let mut user = vec![0u8; head[1].into()];
+        conn.read_exact(&mut user).unwrap();
+        let mut plen = [0u8; 1];
+        conn.read_exact(&mut plen).unwrap();
+        let mut pass = vec![0u8; plen[0].into()];
+        conn.read_exact(&mut pass).unwrap();
+        assert_eq!(
+            (user.as_slice(), pass.as_slice()),
+            (b"bob".as_slice(), b"pw".as_slice())
+        );
+        conn.write_all(&[1, 0]).unwrap();
+        // Read CONNECT request with IPv4 ATYP=1 (since `socks5://` resolved `localhost` locally).
+        let mut req = [0u8; 10];
+        conn.read_exact(&mut req).unwrap();
+        assert_eq!(&req[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+        let dst_port = u16::from_be_bytes([req[8], req[9]]);
+        let mut target = TcpStream::connect((LOOPBACK, dst_port)).unwrap();
+        conn.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut c2 = conn.try_clone().unwrap();
+        let mut t2 = target.try_clone().unwrap();
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut c2, &mut t2);
+            let _ = t2.shutdown(Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut target, &mut conn);
+    });
+
+    let authed = Case::start(
+        LOOPBACK,
+        Proxy {
+            allow: vec![
+                rule("localhost", target_port),
+                rule("127.0.0.1", target_port),
+            ],
+            through: Some(
+                format!("socks5://bob:pw@127.0.0.1:{mock_port}")
+                    .parse()
+                    .unwrap(),
+            ),
+            request_limit: PATIENCE,
+            connect_limit: PATIENCE,
+            ..Proxy::default()
+        },
+    );
+    let (mut client, status) = authed.ask("localhost", target_port);
+    assert_eq!(status, 200);
+    assert!(matches!(
+        authed.report().event,
+        Event::Allowed { resolved: Some(ip) } if ip == "127.0.0.1".parse::<IpAddr>().unwrap()
+    ));
+    client.write_all(b"auth").unwrap();
+    assert_eq!(read_as_many(&client, "AUTH"), "AUTH");
 }
