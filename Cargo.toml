@@ -33,7 +33,7 @@ required-features = ["command"]
 
 [dependencies]
 clic = { workspace = true, features = ["chain"], optional = true }
-wire = { path = "../wire", default-features = false }
+wire = { workspace = true }
 humantime-serde = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 
