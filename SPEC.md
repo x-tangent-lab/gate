@@ -18,7 +18,7 @@ What it does:
 - Goes out through another HTTP or SOCKS 5 proxy (with optional authentication) when told of one.
 - Takes new `allow` / `deny` rules while it serves.
 - Stops when the caller drops it.
-- Is a library, and a command that does the same from a description.
+- Is a library, and a root command configured via `clic` 1.1 (`.toml`/`.json` files, `GATE_*` env vars, and CLI flags/key=value overrides).
 
 It is built on the `wire` crate, which serves the socket and copies the bytes. The gate adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
 
@@ -236,79 +236,50 @@ What it must not know:
 
 The features in `Cargo.toml`:
 
-- `serde`: a `Proxy` and a `Destination` are read from data and written as data, and so are the reports of a gate. It brings in `serde` and `humantime-serde`.
-- `command`: the `gate` command and what reads its chain. It turns `serde` on, and brings in `clic`.
+- `serde`: `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report` can be read from and written to any `serde` format. Brings in `serde` and `humantime-serde`.
+- `command`: the `gate` root command (on by default). Brings in `clic` 1.1, `humantime`, `libc`, and `rustix`, with no `serde` dependency.
 - `default` is `command`.
-- With neither feature, the crate is the library and depends on `wire` alone.
+- With neither feature (`--no-default-features`), the crate is the library and depends on `wire` alone.
 
 ## The command
 
-The command has one verb, `serve`.
+Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
 
-```text
-gate serve [<file> | <operation>]...
-```
+**Global options**
 
-`gate serve` is followed by its description as a chain, which the `clic` crate reads. It serves the address that the description names as the proxy that it describes, until it is killed.
+- `-q`, `--quiet`: suppress normal stdout event lines (`clic::Verbosity`).
+- `--format text|json`: plain-text lines (default) or NDJSON event objects (`clic::Format`).
+- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active ones finish up to `<duration>` before force-closing.
+- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `rules`, `allow`, `deny`, `stats`, and `drain` commands.
+- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (`.toml` or `.json`, repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 
-**The chain**
+**Listener & `[proxy]` keys**
 
-- A chain is any number of arguments, each a TOML file or an operation on one key, applied in order. The description is read once, from what the whole chain leaves.
-- A file is laid over what came before it. A table is merged with the table of the same key, and anything else takes the place of what was there. The list `allow` is replaced whole.
-- An operation works on a path: the keys that lead to a value, joined by dots. `proxy.idle_limit=5m` puts a value at a path. With a `+` before it, nothing may be there yet. With a `~` before it, something must be there already. A `-` and a path removes what is there, which must be something.
-- The value of an operation is read as what its key takes: a text as it is typed, or a number, as in `listen=127.0.0.1:3128`. A value that is written as TOML is read as TOML, as in `'proxy.allow=["example.com:443"]'`.
-- An argument that is not written as an operation is a file.
-- The command takes no option.
-
-**The description** holds what the library is given, under the same names.
-
-| Key | In | What it holds | Must be given | Without it |
+| Key | In | Type | Default | Purpose |
 |---|---|---|---|---|
-| `listen` | The top | The address to listen on, as a text: an address, a colon and a port, such as `"127.0.0.1:3128"`. A name is refused. With port 0, the system chooses a free one. | Yes | |
-| `allow` | `[proxy]` | The list: texts, each a destination, such as `"example.com:443"`, `"*.example.com:443"`, `"192.0.2.7:443"`, `"[2001:db8::7]:443"`, `"example.com:*"` or `"*:443"` | Yes | |
-| `request_limit` | `[proxy]` | A time as a text: how long a client may take to send its request | No | `"10s"` |
-| `connect_limit` | `[proxy]` | A time as a text: how long each address of a destination may take to accept the connection | No | `"10s"` |
-| `max_connections` | `[proxy]` | A whole number: how many connections it serves at the same time | No | 64 |
-| `idle_limit` | `[proxy]` | A time as a text: how long a connection that was let through may be quiet, both ways together, before it ends | No | It may be quiet for as long as it likes |
-| `through` | `[proxy]` | A text: another HTTP proxy to go out through, as a host, a colon and a port, such as `"proxy.example.com:8080"` | No | The gate connects to the destinations itself |
+| `listen` | Top | text | required | IP:port (port `0` picks free port), Unix path (`/` or `.`), or `vsock://<cid>:<port>` |
+| `workers` | Top | `usize >= 1` | `1` | Independent `SO_REUSEPORT` `epoll` loops (TCP only) |
+| `mode` | Top | octal string | none | Permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket |
+| `allow` | `[proxy]` | list of rules | `[]` | Allowed rules (names, `*.domain`, IPs, CIDRs, `*`, ports or `*`) |
+| `deny` | `[proxy]` | list of rules | `[]` | Denied rules (overrides `allow`, on requested host and resolved IPs) |
+| `request_limit` | `[proxy]` | duration | `"10s"` | Whole-request timeout |
+| `connect_limit` | `[proxy]` | duration | `"10s"` | Per-address connect timeout |
+| `max_connections` | `[proxy]` | `usize >= 1` | `64` | Concurrent connection cap (split evenly across `workers`) |
+| `idle_limit` | `[proxy]` | duration | none | Quiet timeout across both directions |
+| `max_duration` | `[proxy]` | duration | none | Hard lifetime ceiling per connection |
+| `max_bytes` | `[proxy]` | `u64` | none | Cumulative byte cap across both directions per connection |
+| `keepalive` | `[proxy]` | duration | none | TCP keepalive idle duration (`Keepalive::from_idle`) |
+| `source` | `[proxy]` | IP address | none | Outbound local TCP bind IP |
+| `through` | `[proxy]` | upstream | none | Upstream proxy (`[http://|socks5h://|socks5://][user:pass@]host:port`) |
+| `through_username` | `[proxy]` | text | none | Upstream username (mutually exclusive with embedded URL credentials) |
+| `through_password` | `[proxy]` | secret | none | Upstream password (`clic::Secret`, redacted in `--print-config`) |
 
-- A key that is none of these is an error, and nothing is served.
+**Signals, live reload (`SIGHUP`), and `--control`**
 
-**What it prints**
-
-- On its output, first `listening on` and the address it listens on. When `listen` has port 0, this line tells the port.
-- Then one line for each report, as it happens. The rules give the three forms of the line.
-- `list read again`, each time it takes the list again.
-- On its error output, `gate: ` and what is wrong.
-- A reader of its output that has left is not an error.
-
-**The list, read again**
-
-- Once a second, the command looks at each file of its chain: when it was last written and how long it is, or that it is not there. At its start it notes this before it reads the files, so that no change is missed.
-- When one of them differs, it reads the whole chain again, files and operations.
-- From a chain that is right, it takes the list alone, and prints `list read again`. It prints this also when the list is the same as before.
-- The other keys are those of its start. A new `listen` or a new limit changes nothing.
-- The whole description has to be right, not the list alone. A chain that has become wrong changes nothing: the command says what is wrong on its error output, and goes on with the list it had.
-- No connection ends for a new list.
-- A chain with no file is never read again.
-
-**How it ends**
-
-- It ends with 1 when it cannot serve what it is given, and says why on its error output:
-  - no verb, or another one than `serve`, for which it says how it is used;
-  - a file that cannot be read;
-  - an operation that cannot be done;
-  - a key that the description does not have;
-  - a key that must be given and is not;
-  - a value that its key does not take, such as an entry of the list that is not a destination;
-  - an address that it cannot listen on, such as one that is taken, for which the message starts with that address.
-- It ends with no other code. Once it serves, it does not end by itself, so it never ends with 0.
-- It ends when it is killed, and every connection ends with it.
-
-**What a description cannot say**, and only the library does:
-
-- Serve a socket that exists already, such as one that listens in another network.
-- Give the reports to the code of a caller.
+- `SIGINT`/`SIGTERM` are received on the main thread via `signalfd` (blocked before worker threads spawn). The command drains up to `--drain` (or stops immediately via `Drop`), flushes all final `ended` reports, removes created Unix sockets (verified by `(dev, ino)`), and exits `0`.
+- `SIGHUP` reloads `-c`/`--config` files only (with startup env and CLI overrides), atomically swaps `allow`/`deny` rules across all workers, updates Unix socket `mode` in place if changed, and prints `reloaded` (or `{"event":"reloaded"}`). Invalid configs log `reload failed` to `stderr` without altering active rules. If started without `-c` config files, `SIGHUP` logs `gate: SIGHUP ignored: no config file was given` and changes nothing.
+- `--control <path>` runs on the main thread's `poll` loop alongside `signalfd` with `0o600` permissions, a 2-second client timeout, an 8192-byte line limit, and inode-checked cleanup on exit. Supports `rules`, `allow [<rule>...]`, `deny [<rule>...]`, `stats`, and `drain [<duration>]`.
+- Validation errors and bind failures exit `1` without serving; CLI usage errors exit `2`.
 
 **Examples**
 
@@ -316,54 +287,42 @@ The two worked examples (TOML files, shell commands, and folded library code) li
 
 ## Requirements and limits
 
-- A Unix system. It has only been run on Linux.
-- The commands of the README's examples need `python3` and `curl`. No test runs them.
-- A request of HTTP is given up once more than 8192 bytes have come without its end. So is the answer of the proxy that the gate goes out through.
-- A name has at most 253 characters, and only the letters of ASCII, digits, `-`, `.` and `_`.
-- A connection carries one request for a page, and a page is asked for over plain HTTP only.
-- `listen` takes one address, and no name.
-- The command looks at its files once a second, so it takes a new list within a second or so. A change that leaves a file's time and length as they were is not seen.
+- Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `SO_REUSEPORT`, `AF_VSOCK`).
+- The shell commands in `README.md` use `python3` and `curl`; `cargo test` runs the library examples.
+- An HTTP request head (or upstream HTTP `CONNECT` answer head) is capped strictly at 8192 bytes.
+- A domain name has at most 253 characters, ASCII letters/digits/`-`/`.`/`_`, no empty labels, and rejects legacy numeric IPv4 notations (`127.1`, `0177.0.0.1`, `0x7f000001`, `2130706433`).
+- A plain-HTTP connection carries one request.
 - A list of host names can be bypassed by domain fronting: a client that asks for an allowed name and then speaks to another site behind the same server is let through.
 
 ## Files
 
-- `Cargo.toml`: the features, the command, and what the crate depends on.
-- `README.md`: the scope, the command and the examples. It is also the documentation of the library.
-- `src/lib.rs`: what a caller uses: a destination, a proxy, a report, a gate, and `serve`. It has no header of its own: its top is the README.
-- `src/allow.rs`: the list of a proxy: what is on it, and which addresses must be on it themselves.
-- `src/http.rs`: the HTTP that a proxy speaks with its client: reading the request for a destination, which asks to connect to it or for a page of it, and answering it.
-- `src/proxy.rs`: what a proxy does with one connection before any byte is copied: it reads the connection's request, decides whether its destination is allowed, connects to it, and answers.
-- `src/socks.rs`: the SOCKS that a proxy speaks with its client, in its version 5: reading the request to connect to a destination, and answering it.
-- `src/text.rs`: a destination as text: a host, a colon and a port, with an IPv6 address between brackets.
-- `src/read.rs`: what reading from data needs besides the names of the fields: what stands for a limit of a proxy that the data leaves out, and an error from what it says. It is built with the feature `serde`.
-- `src/write.rs`: what writing a report as data needs besides the names of its fields. It is built with the feature `serde`.
-- `src/main.rs`: the `gate` command: it serves the address that its description names as the proxy that it describes, prints what happens to each connection, and takes the list again each time a file of its chain changes.
-- `tests/gate.rs`: each test serves a real listening socket on the loopback as a proxy, and talks to it as a client would.
-- `tests/command.rs`: the `gate` command, run as a user runs it: what it prints for each connection, and what it refuses to serve.
-- `tests/data.rs`: a proxy and the reports of a gate as data: what is written is read back the same.
-- `tests/trial/mod.rs`: starts a command in a test, gives the lines it prints as they come, and kills it when the test lets go of it.
+- `Cargo.toml`: features (`command`, `serde`), version `0.2.0`, and pinned dependency versions.
+- `README.md`: scope, command reference, and examples (also the library crate root docs).
+- `src/lib.rs`: public API (`Destination`, `Rule`, `Target`, `Upstream`, `UpstreamScheme`, `Credentials`, `Protocol`, `Request`, `Overrides`, `Decision`, `Proxy`, `Report`, `Event`, `Refusal`, `Listener`, `Gate`, `serve`, `serve_with`, and re-exports `Stats`, `Keepalive`, `vsock`).
+- `src/text.rs`: parsing and formatting for `Destination`, `Rule`, `Upstream`, host names, CIDR masking, and RFC 4648 Base64 encoding.
+- `src/allow.rs`: compiled `RuleSet` (`allow`/`deny` with deny precedence), IPv4/IPv6 CIDR matching, and local/private address detection.
+- `src/http.rs`: HTTP proxy protocol (`CONNECT`, plain-HTTP page forwarding with strict header/path validation, hop-by-hop header stripping, refusals, Basic `Proxy-Authorization`, and upstream `CONNECT` response reading).
+- `src/socks.rs`: SOCKS 5 server (RFC 1928) and upstream client (`socks5h://`/`socks5://` with optional RFC 1929 auth).
+- `src/proxy.rs`: transport-agnostic buffered stream reader, protocol detection, custom policy invocation, dialing (direct with local-IP/deny checks or via upstream), and handoff preparation.
+- `src/read.rs` / `src/write.rs`: `serde`-only helpers (proxy defaults, keepalive shorthand/full form, `io::Error` text round-trip).
+- `src/main.rs`: root `gate` binary driven by `clic` 1.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP`, `signalfd`, TCP `workers`, Unix `mode`, `vsock://`).
+- `src/control.rs`: CLI-only `0o600` Unix control socket server (`rules`, `allow`, `deny`, `stats`, `drain`).
+- `tests/`: `gate.rs` (library integration tests), `command.rs` (CLI integration tests), `data.rs` (`serde` round-trip tests), and `trial/mod.rs` (child process harness with signal support).
 
 ## Tests
 
-The tests need no internet: the proxies and the destinations are on the loopback. The tests of the command start it with `tests/trial/mod.rs`.
+The tests need no internet: proxies, destinations, and mock upstreams run on loopback or temporary Unix sockets.
 
-- **The list** (in `src/allow.rs`). What each kind of entry stands for and what it does not: a name, every name under a name, a `*` inside a name, a `*` alone, an entry for every port, an address, an IPv4 address written as IPv6. Which addresses are local and which are public, with the edges of the private ranges and of the shared range.
-- **A destination as text** (in `src/text.rs`). Every kind of host with every kind of port reads back from its text as itself. Texts that lack a host or a port are refused.
-- **A request of HTTP** (in `src/http.rs`). Addresses of both families are read. A request that names no destination is told from one that cannot be read, over many malformed first lines. A request for a page goes on with its path, with port 80 when it has none, with the host of its address, without the headers that were for the proxy and their continued lines, and with the order to close. Both forms of it, for a server and for a proxy, differ by the address alone.
-- **Refusals by the list** (in `tests/gate.rs`). A destination that is not listed gets 403, and nothing is connected to. A listed name that leads to this machine is refused when its address is not listed. The entry for everything opens nothing of this machine, by address or by name, until the address is listed.
-- **A new list** (in `tests/gate.rs`). What is asked for after it is judged by it, and a connection that was let through before still carries bytes.
-- **Limits** (in `tests/gate.rs`). A quiet connection ends after `idle_limit` and reports what it carried. A request of 8193 bytes with no end gets 400. A request that comes one byte at a time gets 400 once `request_limit` has passed.
-- **A request for a page** (in `tests/gate.rs`). It reaches its server as that server takes it, with the body that follows it, and the server's answer reaches the client. A page of a destination that is not listed gets 403, and a path alone gets 405.
-- **SOCKS 5** (in `tests/gate.rs`). It is served on the same socket as HTTP, by the same list, for an address of either family and for a name. Bytes go both ways. Each refusal has the reply of the protocol, and a client that only offers a password is told that no way is taken.
-- **Another proxy** (in `tests/gate.rs`). A connection and a request for a page go through two gates. What the inner list does not hold never reaches the outer one. What the outer one refuses is not reachable, with its status in the error.
-- **Bytes and reports** (in `tests/gate.rs`). What a client sends in the same piece as its request reaches the destination. Each report has the right number, destination and count of bytes each way.
-- **Stopping** (in `tests/gate.rs`). The last reports are made before the drop returns. The drop does not wait for a client that has not asked yet.
-- **The command** (in `tests/command.rs`). It prints where it listens, with a port that the system chose, then the line of each report. Its description is what its chain leaves. A wrong key, a wrong entry, a taken address and an operation that cannot be done each end it with 1, with what is wrong on its error output and nothing served. It takes the list again when its file changes, and keeps the list it had when the file has become wrong.
-- **As data** (in `tests/data.rs`). A proxy with every kind of entry, with its limits and without them, is read back as it was written. So is a report of each thing that can happen, and the error of a destination that could not be reached keeps what it says.
-- **The README.** `cargo test` runs its examples in code as tests of the documentation. No test reads the files of its examples or types their commands. One did until 7 December 2026: the decisions say why it is gone.
+- **Rules & text** (`src/text.rs`, `src/allow.rs`): destination/rule/upstream round-trips, strict rejection of malformed rules and wildcards in destinations/upstreams, legacy IPv4 and empty-label rejection, CIDR masking and matching (including IPv4-mapped IPv6), deny-overrides-allow, and local/private ranges.
+- **HTTP & upstream parsing** (`src/http.rs`, `src/proxy.rs`): address parsing, plain-HTTP rewriting, `Connection`-nominated hop-by-hop stripping, bare `\r`/`\n` and obs-fold smuggling rejection, and upstream `CONNECT` status-line validation.
+- **Library integration** (`tests/gate.rs`): allow/deny/CIDR/post-DNS checks, live rule replacement, limits (`idle_limit`, `max_duration`, `max_bytes`, `source`, strict 8192-byte head limit, slowloris), plain HTTP, SOCKS 5 (including RFC 1928 `[5, 0xff]` immediate close), Unix socket listeners, `serve_with` policy hooks and per-connection overrides, HTTP Basic upstream auth, `socks5h://`/`socks5://` upstreams with RFC 1929 auth, enriched `Report` fields, `stats()`, `drain()`, and immediate `Drop`.
+- **Command integration** (`tests/command.rs`): config files, env vars, CLI overrides, text and NDJSON `--format json` output, `--print-config` secret redaction, invalid configs and exit codes `1`/`2`, `SIGHUP` reload and error retention, `SIGTERM` + `--drain`, Unix socket `mode` + in-place reload + cleanup, TCP `workers` (`SO_REUSEPORT`), and `--control` (`rules`, `allow`, `deny`, `stats`, `drain`).
+- **Serialization** (`tests/data.rs`): full `serde` round-trip of `Proxy` (including `Rule`, `deny`, `Keepalive` shorthand and full struct, `Upstream` with redacted `Credentials`) and enriched `Report`.
+- **README doctests**: `cargo test` compiles and executes both library examples in `README.md`.
 
 ## Decisions
 
+- **Upgrade CLI to `clic` `v1.1.0` root command, `SIGHUP` reload, `--control`, and `v0.2.0`.** On 7 December 2026 the owner approved upgrading the `gate` binary to a `clic` 1.1 root command (removing `serde` from `command`), replacing 1s file polling with `SIGHUP` config-file reload, adding `signalfd` + `--drain`, `-q`/`--format json`, `--control <path>`, TCP `workers`, Unix `mode`, `vsock://`, `through_username`/`through_password` (`clic::Secret`), expanding CI to test feature combinations, and releasing `v0.2.0`.
 - **Generic policy, validated rules, enriched reports, and upstream auth/SOCKS 5.** On 7 December 2026 the owner approved separating concrete `Destination` from validated `Rule` (adding IPv4/IPv6 CIDR ranges and `deny`-overrides-`allow`), adding `serve_with` custom policy hooks with per-connection `Overrides`, enriching `Report` with `peer`, `protocol`, `resolved`, `duration`, and `Refusal::Denied`, and adding `Upstream` with HTTP Basic `Proxy-Authorization` and SOCKS 5 (`socks5h://`, `socks5://`) support.
 - **Upgrade to `wire` `v0.2.0`.** On 7 December 2026 the owner approved upgrading the transport engine to `wire` `v0.2.0` (`epoll` + `splice(2)` data plane, buffered request reading with `prepend`, unified `Listener` over TCP/Unix/vsock, `Gate::stats`, `Gate::drain`, `Proxy::default`, and transport controls `max_duration`, `max_bytes`, `keepalive`, and `source`).
 - **Harden proxy engine and pre-compile the allowlist.** On 7 December 2026 the owner approved fixing strict HTTP request size and header/smuggling validation, rejecting non-canonical numeric IPv4 notations, fixing upstream `CONNECT` status parsing, closing immediately on SOCKS 5 auth rejection per RFC 1928 §3, retrying `EINTR` during protocol detection, pre-compiling the allowlist behind `RwLock<Arc<_>>`, and deduplicating README examples out of `SPEC.md`.
