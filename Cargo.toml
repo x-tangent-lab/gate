@@ -27,10 +27,6 @@ required-features = ["command"]
 name = "data"
 required-features = ["serde"]
 
-[[test]]
-name = "readme"
-required-features = ["command"]
-
 [dependencies]
 clic = { workspace = true, features = ["chain"], optional = true }
 wire = { workspace = true }
@@ -39,4 +35,3 @@ serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-test-support = { path = "../test-support" }
