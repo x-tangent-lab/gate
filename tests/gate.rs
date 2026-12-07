@@ -3,7 +3,8 @@
 //! loopback too, so no test needs the internet.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -92,9 +93,7 @@ fn proxy(allow: &[(&str, u16)]) -> Proxy {
         allow: allow.iter().map(entry).collect(),
         request_limit: PATIENCE,
         connect_limit: PATIENCE,
-        max_connections: 64,
-        idle_limit: None,
-        through: None,
+        ..Proxy::default()
     }
 }
 
@@ -663,4 +662,150 @@ fn dropping_it_does_not_wait_for_a_client_that_has_not_asked_yet() {
     drop(case);
     assert!(started.elapsed() < PATIENCE);
     assert!(matches!(client.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+}
+
+#[test]
+fn serves_http_and_socks_over_a_unix_socket_listener() {
+    let (http_port, _) = destination(shout);
+    let (socks_port, _) = destination(shout);
+    let path = std::env::temp_dir().join(format!("gate-unix-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (sender, reports) = mpsc::channel();
+    let gate = gate::serve(
+        listener,
+        proxy(&[("127.0.0.1", http_port), ("127.0.0.1", socks_port)]),
+        move |report| {
+            let _ = sender.send(report);
+        },
+    )
+    .unwrap();
+
+    // HTTP CONNECT over Unix socket, including trailing payload in the same write.
+    let mut client = UnixStream::connect(&path).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(
+        client,
+        "CONNECT 127.0.0.1:{http_port} HTTP/1.1\r\n\r\nhello"
+    )
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200 "));
+    let mut reply = [0u8; 5];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"HELLO");
+    drop(client);
+
+    // SOCKS 5 over the same Unix socket.
+    let mut client = UnixStream::connect(&path).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.write_all(&[5, 1, 0]).unwrap();
+    let mut way = [0u8; 2];
+    client.read_exact(&mut way).unwrap();
+    assert_eq!(way, [5, 0]);
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    req.extend(socks_port.to_be_bytes());
+    client.write_all(&req).unwrap();
+    let mut ans = [0u8; 10];
+    client.read_exact(&mut ans).unwrap();
+    assert_eq!(ans[..2], [5, 0]);
+    client.write_all(b"ok").unwrap();
+    let mut echoed = [0u8; 2];
+    client.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"OK");
+    drop(client);
+
+    let stats = gate.drain(Some(PATIENCE));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(stats.accepted, 2);
+    assert_eq!(stats.joined, 2);
+    assert_eq!(stats.sent, 7);
+    assert_eq!(stats.received, 7);
+    assert!(matches!(
+        reports.recv_timeout(PATIENCE).unwrap().event,
+        Event::Allowed
+    ));
+}
+
+#[test]
+fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
+    // 1. max_bytes caps total cumulative bytes across both directions.
+    let (port, _) = destination(shout);
+    let capped = Proxy {
+        max_bytes: Some(8),
+        source: Some("127.0.0.1".parse::<IpAddr>().unwrap()),
+        ..proxy(&[("127.0.0.1", port)])
+    };
+    let case = Case::start(LOOPBACK, capped);
+    let mut client = case.open(port);
+    assert!(matches!(case.report().event, Event::Allowed));
+    client.write_all(b"abcdefghij").unwrap();
+    let got = read_all(&client);
+    assert!(got.len() <= 8, "{got:?}");
+    let Event::Ended { sent, received } = case.report().event else {
+        panic!("expected Ended");
+    };
+    assert!(sent + received <= 8, "sent={sent} received={received}");
+
+    // 2. max_duration ends an active connection even while traffic flows.
+    let (port, _) = destination(shout);
+    let timed = Proxy {
+        max_duration: Some(Duration::from_millis(200)),
+        ..proxy(&[("127.0.0.1", port)])
+    };
+    let case = Case::start(LOOPBACK, timed);
+    let client = case.open(port);
+    assert!(matches!(case.report().event, Event::Allowed));
+    let started = Instant::now();
+    let mut writer = client.try_clone().unwrap();
+    let ticker = thread::spawn(move || {
+        for _ in 0..20 {
+            if writer.write_all(b"a").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let _ = read_all(&client);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+    let _ = ticker.join();
+
+    // 3. drain waits for an open connection to finish and returns final stats.
+    let (port, _) = destination(shout);
+    let case = Case::new(&[("127.0.0.1", port)]);
+    let mut client = case.open(port);
+    assert!(matches!(case.report().event, Event::Allowed));
+    assert_eq!(case.gate.stats().active, 1);
+
+    let Case {
+        address,
+        reports,
+        gate,
+    } = case;
+    let drainer = thread::spawn(move || gate.drain(Some(PATIENCE)));
+    // Once draining begins, the listener closes; let the active connection finish.
+    thread::sleep(Duration::from_millis(50));
+    assert!(TcpStream::connect(address).is_err());
+    client.write_all(b"bye").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&client), "BYE");
+
+    let final_stats = drainer.join().unwrap();
+    assert_eq!(final_stats.accepted, 1);
+    assert_eq!(final_stats.joined, 1);
+    assert_eq!(final_stats.active, 0);
+    assert_eq!((final_stats.sent, final_stats.received), (3, 3));
+    assert!(matches!(
+        reports.into_inner().unwrap().try_recv().map(|r| r.event),
+        Ok(Event::Ended {
+            sent: 3,
+            received: 3
+        })
+    ));
 }

@@ -2,9 +2,10 @@
 //! the same.
 
 use std::io;
+use std::net::IpAddr;
 use std::time::Duration;
 
-use gate::{Destination, EVERY_PORT, Event, Proxy, Refusal, Report};
+use gate::{Destination, EVERY_PORT, Event, Keepalive, Proxy, Refusal, Report};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -38,17 +39,32 @@ fn what_is_written_as_data_is_read_back_the_same() {
         connect_limit: Duration::from_secs(3),
         max_connections: 7,
         idle_limit: Some(Duration::from_secs(90)),
+        max_duration: Some(Duration::from_secs(300)),
+        max_bytes: Some(1_048_576),
+        keepalive: Some(Keepalive::from_idle(Duration::from_secs(30))),
+        source: Some("127.0.0.1".parse::<IpAddr>().unwrap()),
         through: Some(destination("proxy.example", 3128)),
     };
     let open = Proxy {
         allow: Vec::new(),
         idle_limit: None,
+        max_duration: None,
+        max_bytes: None,
+        keepalive: None,
+        source: None,
         through: None,
         ..limited.clone()
     };
     for proxy in [limited, open] {
         assert_eq!(format!("{:?}", again(&proxy)), format!("{proxy:?}"));
     }
+
+    // Duration shorthand for `keepalive` deserializes via `Keepalive::from_idle`.
+    let shorthand: Proxy = serde_json::from_str(r#"{"allow":[],"keepalive":"30s"}"#).unwrap();
+    assert_eq!(
+        shorthand.keepalive,
+        Some(Keepalive::from_idle(Duration::from_secs(30)))
+    );
 
     let unreachable = io::Error::from_raw_os_error(111);
     let events = [
