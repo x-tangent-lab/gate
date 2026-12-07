@@ -64,18 +64,19 @@ pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
 }
 
 /// Reads up to the end of a request or of an answer and no further, or
-/// `None` when none comes whole before the deadline.
+/// `None` when none comes whole before the deadline or within `LONGEST` bytes.
 pub(crate) fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
-    while request.len() <= LONGEST {
+    while request.len() < LONGEST {
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())?;
         client.set_read_timeout(Some(left)).ok()?;
+        let room = (LONGEST - request.len()).min(chunk.len());
         // Looks at what has arrived without taking it, since some of it may
         // come after the request.
-        let arrived = match client.peek(&mut chunk) {
+        let arrived = match client.peek(chunk.get_mut(..room)?) {
             Ok(0) => return None,
             Ok(arrived) => arrived,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -108,13 +109,26 @@ pub(crate) fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<
 /// for a page go on to the destination.
 fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     let request = str::from_utf8(request).map_err(|_| Refusal::Unreadable)?;
-    let (first, headers) = request.split_once("\r\n").unwrap_or_default();
+    let head = request
+        .strip_suffix("\r\n\r\n")
+        .ok_or(Refusal::Unreadable)?;
+    let (first, headers) = match head.split_once("\r\n") {
+        Some((first, headers)) => (first, headers),
+        None => (head, ""),
+    };
+    if first.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(Refusal::Unreadable);
+    }
+    validate_headers(headers)?;
     let mut words = first.split(' ');
     let (Some(method), Some(target), Some(version @ ("HTTP/1.0" | "HTTP/1.1")), None) =
         (words.next(), words.next(), words.next(), words.next())
     else {
         return Err(Refusal::Unreadable);
     };
+    if !is_token(method) {
+        return Err(Refusal::Unreadable);
+    }
     if method == "CONNECT" {
         let destination = destination(target).ok_or(Refusal::Unreadable)?;
         return Ok(Asked {
@@ -125,7 +139,7 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     // Any other request is for a page, which names its destination with
     // the address of the page. It is not for this proxy otherwise.
     let scheme = target.get(..PLAIN.len()).unwrap_or_default();
-    if method.is_empty() || !scheme.eq_ignore_ascii_case(PLAIN) {
+    if !scheme.eq_ignore_ascii_case(PLAIN) {
         return Err(Refusal::NotATunnel);
     }
     let address = &target[PLAIN.len()..];
@@ -133,6 +147,9 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
         Some(at) => address.split_at(at),
         None => (address, ""),
     };
+    if path.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err(Refusal::Unreadable);
+    }
     // A page with no port is on the one of plain HTTP.
     let with_port = format!("{host}:80");
     let destination = destination(host)
@@ -148,6 +165,59 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
         destination,
         page: Some(page),
     })
+}
+
+/// Validates header lines: rejects bare `\r` or `\n`, leading continuation
+/// lines with no preceding header, empty lines, and invalid header field names.
+fn validate_headers(headers: &str) -> Result<(), Refusal> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let mut saw_header = false;
+    for line in headers.split("\r\n") {
+        if line.is_empty() || line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(Refusal::Unreadable);
+        }
+        if line.starts_with([' ', '\t']) {
+            if !saw_header {
+                return Err(Refusal::Unreadable);
+            }
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return Err(Refusal::Unreadable);
+        };
+        if !is_token(name) {
+            return Err(Refusal::Unreadable);
+        }
+        saw_header = true;
+    }
+    Ok(())
+}
+
+/// Whether `text` is a non-empty HTTP token (RFC 9110 §5.6.2).
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// What the address of a page starts with, when the page is over plain
@@ -166,22 +236,45 @@ const NOT_PASSED_ON: [&str; 5] = [
 
 /// A request for a page as it goes on, for this target: the host that the
 /// address of the page names, whatever the client wrote for one, the
-/// client's headers but the ones that were for the proxy, and the order to
-/// close the connection after the answer, so that one connection carries
-/// one request to one destination.
+/// client's headers but the ones that were for the proxy (including any
+/// hop-by-hop headers nominated by `Connection`), and the order to close the
+/// connection after the answer, so that one connection carries one request
+/// to one destination.
 fn passed_on(method: &str, target: &str, version: &str, host: &str, headers: &str) -> Vec<u8> {
-    let mut request = format!("{method} {target} {version}\r\nHost: {host}\r\n");
-    let mut passed_on = true;
-    for line in headers.split("\r\n").filter(|line| !line.is_empty()) {
-        // A line that starts with a blank goes on with the header before.
-        if !line.starts_with([' ', '\t']) {
-            let name = line.split(':').next().unwrap_or_default().trim_end();
-            let kept = |dropped: &&str| name.eq_ignore_ascii_case(dropped);
-            passed_on = !NOT_PASSED_ON.iter().any(kept);
+    let mut hop_by_hop: Vec<String> = Vec::new();
+    let mut in_connection = false;
+    if !headers.is_empty() {
+        for line in headers.split("\r\n") {
+            let value = if line.starts_with([' ', '\t']) {
+                in_connection.then_some(line)
+            } else {
+                let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+                in_connection = name.eq_ignore_ascii_case("connection");
+                in_connection.then_some(rest)
+            };
+            if let Some(value) = value {
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    hop_by_hop.push(token.to_ascii_lowercase());
+                }
+            }
         }
-        if passed_on {
-            request.push_str(line);
-            request.push_str("\r\n");
+    }
+
+    let mut request = format!("{method} {target} {version}\r\nHost: {host}\r\n");
+    let mut kept = false;
+    if !headers.is_empty() {
+        for line in headers.split("\r\n") {
+            // A line that starts with a blank goes on with the header before.
+            if !line.starts_with([' ', '\t']) {
+                let name = line.split(':').next().unwrap_or_default();
+                let static_drop = NOT_PASSED_ON.iter().any(|d| name.eq_ignore_ascii_case(d));
+                let dynamic_drop = hop_by_hop.iter().any(|d| name.eq_ignore_ascii_case(d));
+                kept = !static_drop && !dynamic_drop;
+            }
+            if kept {
+                request.push_str(line);
+                request.push_str("\r\n");
+            }
         }
     }
     request.push_str("Connection: close\r\n\r\n");
@@ -316,6 +409,7 @@ mod tests {
                        Proxy-Connection: keep-alive\r\n\
                        proxy-authorization: Basic abc\r\n\
                        Connection: keep-alive,\r\n upgrade\r\n\
+                       Upgrade: h2c\r\n\
                        Keep-Alive: timeout=5\r\n\
                        Content-Length: 4\r\n\r\n";
         let expected = "POST /form HTTP/1.0\r\n\
@@ -324,6 +418,35 @@ mod tests {
                         Content-Length: 4\r\n\
                         Connection: close\r\n\r\n";
         assert_eq!(page(request), ("example.com:80".into(), expected.into()));
+    }
+
+    #[test]
+    fn rejects_smuggling_and_malformed_headers() {
+        let bad_requests = [
+            // Bare LF in path
+            "GET http://example.com/a\nHost:evil.com HTTP/1.1\r\n\r\n",
+            // Bare CR in path
+            "GET http://example.com/a\rHost:evil.com HTTP/1.1\r\n\r\n",
+            // Bare LF in header value
+            "GET http://example.com/ HTTP/1.1\r\nX-Test: a\nHost: evil.com\r\n\r\n",
+            // Bare CR in header value
+            "GET http://example.com/ HTTP/1.1\r\nX-Test: a\rHost: evil.com\r\n\r\n",
+            // Leading whitespace on first header (would fold onto injected Host)
+            "GET http://example.com/ HTTP/1.1\r\n Host: evil.com\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\n\tHost: evil.com\r\n\r\n",
+            // Header without colon or with whitespace before colon
+            "GET http://example.com/ HTTP/1.1\r\nNoColon\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nHost : evil.com\r\n\r\n",
+            // Invalid method token
+            "G/T http://example.com/ HTTP/1.1\r\n\r\n",
+            "GET\thttp://example.com/ HTTP/1.1\r\n\r\n",
+        ];
+        for request in bad_requests {
+            assert!(
+                matches!(parse(request.as_bytes()), Err(Refusal::Unreadable)),
+                "{request:?}"
+            );
+        }
     }
 
     #[test]
