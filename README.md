@@ -86,7 +86,7 @@ A Unix system. It has only been run on Linux.
 
 ## Examples
 
-Each example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. `cargo test` runs both.
+Each example is a file, with the commands that run it and what they print: a line that starts with `$` is typed in a shell, in the folder that holds the file. The same thing done with the library follows, folded. `cargo test` runs that code, and not the files and their commands.
 
 The destinations are servers on the loopback, so the examples need no internet. The commands use `python3` for a web server, and `curl` for a client.
 
