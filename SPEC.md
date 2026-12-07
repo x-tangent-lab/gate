@@ -10,13 +10,13 @@ What it does:
 
 - Serves a listening stream socket that it is given as a proxy (TCP, Unix domain socket, or Linux `AF_VSOCK`), in whatever network that socket lives.
 - Serves three kinds of client on that one socket: one that asks to connect with `CONNECT host:port`, one that asks for a page over plain HTTP by the address of the page, and one that speaks SOCKS 5.
-- Lets a connection through when its host and port are on the caller's list, and refuses everything else.
+- Lets a connection through when permitted by its `allow`/`deny` rules (or a caller's custom policy hook in the library), and refuses everything else.
 - Looks names up on its own side, so the client needs no name service.
-- Reaches an address on this machine or on a private network only when the list holds that address itself.
+- Reaches an address on this machine or on a private network only when an explicit IP or CIDR `allow` rule matches it (or when a custom policy explicitly allows that requested IP).
 - Copies the bytes both ways as they are.
-- Tells the caller what happens to each connection.
-- Goes out through another HTTP proxy when it is told of one.
-- Takes a new list while it serves.
+- Tells the caller what happens to each connection, including peer address, protocol, resolved IP, byte counts, and duration.
+- Goes out through another HTTP or SOCKS 5 proxy (with optional authentication) when told of one.
+- Takes new `allow` / `deny` rules while it serves.
 - Stops when the caller drops it.
 - Is a library, and a command that does the same from a description.
 
@@ -26,8 +26,7 @@ What it does not do:
 
 - Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
 - Carry UDP, or the traffic of a program that does not use a proxy.
-- Say who it is to the proxy that it goes out through, or go out through one that speaks SOCKS.
-- Check which address a name leads to when it goes out through another proxy, which is the one that looks the name up.
+- Check which address a name leads to when it goes out through an `http://` or `socks5h://` upstream proxy, which is the one that looks the name up (`socks5://` resolves locally and checks local-address and `deny` rules first).
 - Ask a client of SOCKS who it is, listen for a connection on its behalf, or speak an earlier version of SOCKS.
 
 What it must not know:
@@ -110,36 +109,17 @@ What it must not know:
 - The destination is judged by the same list as one of HTTP.
 - An answer to a request is ten bytes: the version, the reply, and an address and a port that are left empty. They stand for the address the gate connected from, which no client needs.
 
-### A destination as text
+### Destinations, rules, and upstream proxies as text
 
-- A destination is a host and a port. As text it is the host, a colon and the port, as in `example.com:443`. An IPv6 address stands between brackets, as in `[2001:db8::7]:443`.
-- The port is written with digits only, and is from 1 to 65535.
-- In a list, a `*` in the place of the port stands for every port. In a `Destination` that is the port `EVERY_PORT`, which is 0. No connection is ever asked for with it.
-- The host is kept as it is written. An IPv6 address between brackets is put in its usual form: `[2001:DB8:0:0::7]:443` has the host `2001:db8::7`.
-- A destination that is written as text reads back as the same destination.
-- A text is not a destination when it lacks a host or a port, when its port is 0, above 65535, signed or a word, when its host has a colon outside brackets, or when its brackets do not hold an IPv6 address.
-- Such a text is refused with these words, with the text in the place of `example.com`: "`example.com` is not a host, a colon and a port, which is from 1 to 65535, or `*` in a list".
+- A concrete `Destination` is a validated host (domain name, IPv4, or bracketed IPv6) and a port from 1 to 65535 (`example.com:443`, `[2001:db8::7]:443`). Wildcards and port `0` are rejected (`NotADestination`).
+- A `Rule` in `allow` or `deny` is a validated target (`example.com`, `*.example.com`, `192.0.2.7`, `[2001:db8::7]`, `10.0.0.0/8`, `[fc00::/7]`, or `*`) and a port from 1 to 65535 or `*` (`EVERY_PORT = 0`). Malformed patterns (`*example.com`, `*.`, `*.0.0.1`, paths, invalid CIDRs) are rejected at parse time (`NotARule`).
+- An `Upstream` (`through`) is `[http://|socks5h://|socks5://][user:pass@]host:port` targeting a concrete `Destination` (wildcards and port 0 are rejected with `NotAnUpstream`). `Credentials` redact their password in `Debug` output.
 
-### The list
+### Rules and custom policy
 
-- The list holds destinations. A destination is on the list when one entry stands for its host and for its port.
-- A destination that is not on the list is refused. An empty list lets nothing through.
-- An entry stands for one port, or for every port when its port is `*`.
-- The host of an entry is one of four:
-
-| The host of an entry | Stands for | Does not stand for |
-|---|---|---|
-| A name, such as `example.com` | That name | `www.example.com`, `notexample.com`, `example.com.evil.test` |
-| `*.` and a name, such as `*.example.com` | Every name under that name, however deep: `www.example.com`, `a.b.example.com` | The name itself, `example.com`; `notexample.com`; `www.example.com.evil.test` |
-| An address, such as `192.0.2.7` or `2001:db8::7` | That address | Any other address |
-| `*` alone | Every name, and every address that is not local | An address that is local |
-
-- Names are compared without regard to case. A final dot of an entry is dropped.
-- A `*` anywhere else in a host stands for nothing: the entries `*example.com`, `www.*.com` and `*.` let nothing through.
-- No entry for names stands for an address: `*.0.0.1` does not stand for `127.0.0.1`.
-- An address is compared as an address, not as text: `2001:db8:0:0:0:0:0:7` is `2001:db8::7`. An IPv4 address that is written as IPv6, such as `::ffff:192.0.2.7`, is that IPv4 address.
-- So `example.com:*` is every port of one name, `*:443` is one port of every host, and `*:*` is everything but what is local.
-- A destination that the list does not hold is refused before any name is looked up and before anything is connected to.
+- A gate has compiled `allow` and `deny` lists (`Rule`). `deny` always wins over `allow`, checked both on the requested destination and on resolved IPs (for direct connections and `socks5://` upstreams).
+- In `allow`, `*` matches every domain name and every non-local IP address, never local addresses; explicit IP and CIDR entries match local addresses they cover. In `deny`, `*` matches every host including local addresses.
+- With `serve_with`, a caller provides a synchronous decision callback receiving `(connection, peer, protocol, destination)` that returns `Decision::Allow`, `Decision::AllowWith(Overrides)`, `Decision::Refuse(Refusal)`, or `Decision::Defer` (falling through to `allow`/`deny`). Even when custom policy returns `Allow` for a hostname, post-DNS local-address protection still applies unless the client requested that IP directly or `allow` explicitly covers it.
 
 ### Local addresses
 
@@ -161,15 +141,11 @@ What it must not know:
 
 ### Going out through another proxy
 
-- With `through`, the gate connects to no destination itself. It asks the other proxy, which speaks HTTP, for each destination that its own list lets through.
-- The list decides first. What it does not hold is refused, and never reaches the other proxy.
-- The gate looks the name of the other proxy up, and tries each of its addresses, each with `connect_limit`. The other proxy is reached wherever it is, on the list or not.
-- When the other proxy cannot be reached, the destination is not reachable.
-- For a request to connect, of HTTP or of SOCKS, the gate sends the other proxy a `CONNECT` for the destination. It then waits for the answer, for up to `connect_limit` more. Any `HTTP/1.0` or `HTTP/1.1` status line with a 3-digit status in the 200s opens the way.
-- Any other status makes the destination not reachable, and the error says "the proxy it goes out through answered" and the status. No whole answer in time makes it not reachable too, and the error says "the proxy it goes out through said nothing".
-- A request for a page is not asked for first. It goes on to the other proxy as a proxy takes it, with the address of the page in the place of the path, and that proxy answers the client. The gate reports the connection as let through, whatever that proxy answers.
-- The other proxy looks the names up, so the gate cannot see which address a name leads to. A name on the list is let through whatever it leads to.
-- An address that a client asks for as such is still checked: a local one is let through only when the list holds it.
+- With `through` (`Upstream`), the gate connects to no destination itself. It forwards allowed connections through an upstream HTTP (`http://` or bare `host:port`) or SOCKS 5 (`socks5h://` or `socks5://`) proxy, with optional username/password authentication (HTTP Basic `Proxy-Authorization` or SOCKS 5 RFC 1929).
+- Policy and rules decide first. Refused requests never reach the upstream proxy.
+- For `http://`: `CONNECT` requests (from HTTP `CONNECT` or SOCKS 5 clients) send `CONNECT` (plus Basic `Proxy-Authorization` if configured) and require an `HTTP/1.0` or `HTTP/1.1` `2xx` status line. Plain-HTTP page requests go on in proxy form (with Basic `Proxy-Authorization` injected if configured).
+- For `socks5h://`: opens a SOCKS 5 `CONNECT` tunnel passing domain names remotely (ATYP=3); plain-HTTP page requests are then written in origin form over the tunnel.
+- For `socks5://`: resolves names locally first (applying post-DNS `deny` and local-address checks) and opens a SOCKS 5 `CONNECT` tunnel to the checked IP address (ATYP=1/4).
 
 ### What a client is told
 
@@ -177,8 +153,9 @@ What it must not know:
 |---|---|---|---|---|
 | The request cannot be read, or does not come in time | `Unreadable` | `HTTP/1.1 400 Bad Request` | 1 | `unreadable request` |
 | The request names no destination | `NotATunnel` | `HTTP/1.1 405 Method Not Allowed`, with `Allow: CONNECT` | 7 | `not a request for a destination` |
-| The destination is not on the list | `NotListed` | `HTTP/1.1 403 Forbidden` | 2 | `not listed` |
-| The destination is on the list, and every address it leads to is local and not on the list itself | `Local` | `HTTP/1.1 403 Forbidden` | 2 | `local address not listed` |
+| The destination is not on the allow list | `NotListed` | `HTTP/1.1 403 Forbidden` | 2 | `not listed` |
+| The destination is explicitly denied by `deny` or custom policy | `Denied` | `HTTP/1.1 403 Forbidden` | 2 | `denied` |
+| The destination is on the list, and every address it leads to is local and not explicitly allowed | `Local` | `HTTP/1.1 403 Forbidden` | 2 | `local address not listed` |
 | The destination cannot be reached | `Unreachable`, with the error | `HTTP/1.1 502 Bad Gateway` | 4 | `unreachable: ` and the error |
 
 - A connection that is let through gets the reply 0 of SOCKS, or the 200 of a request to connect.
@@ -201,7 +178,7 @@ What it must not know:
 ### Reports
 
 - The gate tells the caller three things of a connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
-- A report holds the number of the connection, the destination it asked for, and what happened.
+- A report holds the connection number, optional peer address, optional protocol (`HttpConnect`, `Http`, `Socks5`), optional concrete destination, and what happened (`Allowed { resolved }`, `Refused(Refusal)`, or `Ended { sent, received, duration }`).
 - The destination is as the gate read it: a name in lower case, an address in its usual form. There is none when the request could not be read, or named no destination.
 - A connection that is let through has two reports: one when the way is open, and one when it ends. A connection that is refused has one.
 - The bytes are counted from the moment the connection is let through: `sent` from the client to the destination, and `received` from the destination to the client. The request, the answer of the gate, and the head of a request for a page are not counted.
@@ -387,6 +364,7 @@ The tests need no internet: the proxies and the destinations are on the loopback
 
 ## Decisions
 
+- **Generic policy, validated rules, enriched reports, and upstream auth/SOCKS 5.** On 7 December 2026 the owner approved separating concrete `Destination` from validated `Rule` (adding IPv4/IPv6 CIDR ranges and `deny`-overrides-`allow`), adding `serve_with` custom policy hooks with per-connection `Overrides`, enriching `Report` with `peer`, `protocol`, `resolved`, `duration`, and `Refusal::Denied`, and adding `Upstream` with HTTP Basic `Proxy-Authorization` and SOCKS 5 (`socks5h://`, `socks5://`) support.
 - **Upgrade to `wire` `v0.2.0`.** On 7 December 2026 the owner approved upgrading the transport engine to `wire` `v0.2.0` (`epoll` + `splice(2)` data plane, buffered request reading with `prepend`, unified `Listener` over TCP/Unix/vsock, `Gate::stats`, `Gate::drain`, `Proxy::default`, and transport controls `max_duration`, `max_bytes`, `keepalive`, and `source`).
 - **Harden proxy engine and pre-compile the allowlist.** On 7 December 2026 the owner approved fixing strict HTTP request size and header/smuggling validation, rejecting non-canonical numeric IPv4 notations, fixing upstream `CONNECT` status parsing, closing immediately on SOCKS 5 auth rejection per RFC 1928 §3, retrying `EINTR` during protocol detection, pre-compiling the allowlist behind `RwLock<Arc<_>>`, and deduplicating README examples out of `SPEC.md`.
 - **The library is frozen.** Nothing in it changes without the owner's yes: not to fix a bug, not to add a feature. Whoever finds something wrong or missing says what it is and what the change would be, and waits. This is the owner's rule of 26 November 2026: "those libraries should be stable from now on. do not make a change to those libraries without my approval (bug fixing, adding feature, etc)".

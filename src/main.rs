@@ -57,7 +57,7 @@ fn serve(chain: &[OsString]) -> Box<dyn Error> {
         seen = now;
         match clic::described::<Serve>(chain) {
             Ok(Serve { proxy, .. }) => {
-                gate.allow(proxy.allow);
+                gate.rules(proxy.allow, proxy.deny);
                 say("list read again");
             }
             // The list stays as it was.

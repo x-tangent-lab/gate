@@ -170,21 +170,25 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use gate::{Destination, Event, Gate, Proxy, Refusal, Report};
+use gate::{Destination, Event, Gate, Proxy, Refusal, Report, Rule, Upstream, UpstreamScheme};
 
 /// Serves a proxy with this list on a free port of the loopback, which goes
 /// out through another proxy if one is given. The gate calls `report` from
 /// its own threads, so its reports are sent to this one.
 fn serve(
-    allow: Vec<Destination>,
+    allow: Vec<Rule>,
     through: Option<SocketAddr>,
     reports: mpsc::Sender<Report>,
 ) -> Result<(SocketAddr, Gate), Box<dyn Error>> {
     let proxy = Proxy {
         allow,
-        through: through.map(|other| Destination {
-            host: other.ip().to_string(),
-            port: other.port(),
+        through: through.map(|other| Upstream {
+            scheme: UpstreamScheme::Http,
+            destination: Destination {
+                host: other.ip().to_string(),
+                port: other.port(),
+            },
+            credentials: None,
         }),
         ..Proxy::default()
     };
@@ -216,17 +220,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             let _ = (&connection).write_all(format!("got: {line}").as_bytes());
         }
     });
-    let listed = |host: &str, port| Destination {
-        host: host.into(),
-        port,
-    };
+    let rule = |text: &str| text.parse::<Rule>().unwrap();
     // The server by its address and by a name that leads to it, then one
     // name, and every name under another, both on port 443 alone.
     let allow = vec![
-        listed("127.0.0.1", port),
-        listed("localhost", port),
-        listed("example.com", 443),
-        listed("*.example.net", 443),
+        rule(&format!("127.0.0.1:{port}")),
+        rule(&format!("localhost:{port}")),
+        rule("example.com:443"),
+        rule("*.example.net:443"),
     ];
     let (reports, told) = mpsc::channel();
     let (proxy, first_gate) = serve(allow, None, reports.clone())?;
@@ -273,11 +274,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `localhost` leads to this machine, and is let through since its
     // address is listed too. With the name alone on a list, it is refused.
     assert_eq!(connect(proxy, &format!("localhost:{port}"))?, through);
-    let (lone, lone_gate) = serve(vec![listed("localhost", port)], None, mpsc::channel().0)?;
+    let (lone, lone_gate) = serve(vec![rule(&format!("localhost:{port}"))], None, mpsc::channel().0)?;
     assert!(refused(lone, &format!("localhost:{port}"))?);
 
     // A gate that goes out through the first one.
-    let allow = vec![listed("127.0.0.1", port)];
+    let allow = vec![rule(&format!("127.0.0.1:{port}"))];
     let (inside, inside_gate) = serve(allow, Some(proxy), mpsc::channel().0)?;
     assert_eq!(connect(inside, &format!("127.0.0.1:{port}"))?, through);
 
@@ -297,15 +298,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     for connection in [1, 2, 3, 6, 7] {
         let of = told.iter().filter(|report| report.connection == connection);
         let events: Vec<&Event> = of.map(|report| &report.event).collect();
-        assert!(matches!(events[..], [Event::Allowed, Event::Ended { .. }]));
+        assert!(matches!(events[..], [Event::Allowed { .. }, Event::Ended { .. }]));
     }
     // The gate inside asked the first one for the server.
     let asked = told.iter().find(|report| report.connection == 7);
-    assert_eq!(asked.and_then(|report| report.destination.clone()), Some(listed("127.0.0.1", port)));
+    assert_eq!(
+        asked.and_then(|report| report.destination.clone()),
+        Some(Destination {
+            host: "127.0.0.1".into(),
+            port,
+        })
+    );
     // The end of the first connection says the bytes it carried each way:
     // `ping` and the answer.
     let ended = told.iter().find_map(|report| match report.event {
-        Event::Ended { sent, received } if report.connection == 1 => Some((sent, received)),
+        Event::Ended { sent, received, .. } if report.connection == 1 => Some((sent, received)),
         _ => None,
     });
     assert_eq!(ended, Some((6, 11)));
@@ -358,7 +365,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gate::{Destination, EVERY_PORT, Event, Proxy};
+use gate::{Event, Proxy, Rule};
 
 /// Asks the proxy for a port of this machine, and returns the status of
 /// its answer.
@@ -377,12 +384,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Every host that is not on this machine or on a private network, then
     // this machine's loopback, both with every port.
-    let entry = |host: &str| Destination {
-        host: host.into(),
-        port: EVERY_PORT,
-    };
     let proxy = Proxy {
-        allow: vec![entry("*"), entry("127.0.0.1")],
+        allow: vec!["*:*".parse()?, "127.0.0.1:*".parse()?],
         ..Proxy::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -395,12 +398,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // What was asked for is what a list for this program needs.
     let report = asked.recv()?;
-    assert!(matches!(report.event, Event::Allowed));
+    assert!(matches!(report.event, Event::Allowed { .. }));
     let needed = report.destination.unwrap();
     assert_eq!(needed.to_string(), format!("127.0.0.1:{port}"));
 
     // The same gate, with that list alone: the rest is refused.
-    gate.allow(vec![needed]);
+    gate.allow(vec![Rule::from(needed)]);
     assert_eq!(ask(address, port)?, "200");
     assert_eq!(ask(address, port + 1)?, "403");
     Ok(())

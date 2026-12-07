@@ -2,12 +2,13 @@
 //! 1928): reading the request to connect to a destination, and answering
 //! it.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::time::Instant;
 
 use crate::proxy::{Buffered, ClientStream};
 use crate::text::name;
-use crate::{Destination, Refusal};
+use crate::{Credentials, Destination, Refusal};
 
 /// The first byte of everything that either side writes, which is also
 /// what tells a connection of SOCKS from one of HTTP.
@@ -105,7 +106,7 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
         // A failure that the protocol has no word for.
         Some(Refusal::Unreadable) => 1,
         // Not allowed by the rules.
-        Some(Refusal::NotListed | Refusal::Local) => 2,
+        Some(Refusal::NotListed | Refusal::Denied | Refusal::Local) => 2,
         // The host cannot be reached.
         Some(Refusal::Unreachable(_)) => 4,
         // What was asked for is not supported.
@@ -116,6 +117,167 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
     let answer = [VERSION, reply, 0, 1, 0, 0, 0, 0, 0, 0];
     // A client that has left needs no answer.
     let _ = client.write_all(&answer);
+}
+
+/// Performs a SOCKS 5 client handshake (RFC 1928, plus optional RFC 1929
+/// username/password authentication) over `upstream` to connect to `target`.
+///
+/// When `resolved` is `Some(ip)`, connects to that IP (`socks5://`); when
+/// `None`, sends domain names to the upstream proxy for remote resolution
+/// (`socks5h://`).
+pub(crate) fn connect_upstream(
+    mut upstream: &TcpStream,
+    target: &Destination,
+    resolved: Option<IpAddr>,
+    credentials: Option<&Credentials>,
+    deadline: Instant,
+) -> io::Result<()> {
+    const USERPASS: u8 = 2;
+
+    if let Some(creds) = credentials {
+        if creds.username.len() > 255 || creds.password.len() > 255 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "SOCKS 5 username and password must each be at most 255 bytes",
+            ));
+        }
+        upstream.write_all(&[VERSION, 2, NOBODY, USERPASS])?;
+    } else {
+        upstream.write_all(&[VERSION, 1, NOBODY])?;
+    }
+
+    let mut chosen = [0u8; 2];
+    read_exact_deadline(upstream, &mut chosen, deadline)?;
+    if chosen[0] != VERSION {
+        return Err(io::Error::other(
+            "the proxy it goes out through did not speak SOCKS 5",
+        ));
+    }
+    match chosen[1] {
+        NOBODY => {}
+        USERPASS => {
+            let Some(creds) = credentials else {
+                return Err(io::Error::other(
+                    "the proxy it goes out through required authentication",
+                ));
+            };
+            let mut auth = Vec::with_capacity(3 + creds.username.len() + creds.password.len());
+            auth.push(1); // RFC 1929 subnegotiation version
+            auth.push(creds.username.len() as u8);
+            auth.extend_from_slice(creds.username.as_bytes());
+            auth.push(creds.password.len() as u8);
+            auth.extend_from_slice(creds.password.as_bytes());
+            upstream.write_all(&auth)?;
+            let mut status = [0u8; 2];
+            read_exact_deadline(upstream, &mut status, deadline)?;
+            if status[1] != 0 {
+                return Err(io::Error::other(
+                    "the proxy it goes out through refused authentication",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::other(
+                "the proxy it goes out through accepted no authentication method",
+            ));
+        }
+    }
+
+    let mut req = Vec::with_capacity(7 + target.host.len());
+    req.extend_from_slice(&[VERSION, CONNECT, 0]);
+    let ip = resolved.or_else(|| target.host.parse::<IpAddr>().ok());
+    match ip {
+        Some(IpAddr::V4(v4)) => {
+            req.push(1);
+            req.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => {
+            req.push(4);
+            req.extend_from_slice(&v6.octets());
+        }
+        None => {
+            if target.host.len() > 255 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "destination host name exceeds SOCKS 5 limit",
+                ));
+            }
+            req.push(3);
+            req.push(target.host.len() as u8);
+            req.extend_from_slice(target.host.as_bytes());
+        }
+    }
+    req.extend_from_slice(&target.port.to_be_bytes());
+    upstream.write_all(&req)?;
+
+    let mut head = [0u8; 4];
+    read_exact_deadline(upstream, &mut head, deadline)?;
+    if head[0] != VERSION {
+        return Err(io::Error::other(
+            "the proxy it goes out through sent an invalid SOCKS 5 reply",
+        ));
+    }
+    if head[1] != 0 {
+        return Err(io::Error::other(format!(
+            "the proxy it goes out through replied {}",
+            head[1]
+        )));
+    }
+    match head[3] {
+        1 => {
+            let mut skip = [0u8; 6];
+            read_exact_deadline(upstream, &mut skip, deadline)?;
+        }
+        4 => {
+            let mut skip = [0u8; 18];
+            read_exact_deadline(upstream, &mut skip, deadline)?;
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            read_exact_deadline(upstream, &mut len, deadline)?;
+            let mut skip = vec![0u8; usize::from(len[0]) + 2];
+            read_exact_deadline(upstream, &mut skip, deadline)?;
+        }
+        _ => {
+            return Err(io::Error::other(
+                "the proxy it goes out through sent an unknown address type",
+            ));
+        }
+    }
+    upstream.set_read_timeout(None)?;
+    Ok(())
+}
+
+fn read_exact_deadline(
+    mut stream: &TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut read = 0;
+    while read < buf.len() {
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "the proxy it goes out through said nothing",
+            ));
+        };
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "the proxy it goes out through closed the connection",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Reads exactly as many bytes as an array holds.

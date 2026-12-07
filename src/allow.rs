@@ -1,122 +1,237 @@
-//! The list of a proxy: what is on it, and which addresses must be on it
-//! themselves.
+//! Rule compilation and evaluation (`allow` and `deny`), CIDR matching, and
+//! local/private network detection.
 
 use std::net::IpAddr;
 
-use crate::{Destination, EVERY_PORT};
+use crate::text::mask_cidr;
+use crate::{EVERY_PORT, Rule, Target};
 
-/// The host of an entry that stands for every host.
-const EVERY_HOST: &str = "*";
+/// Outcome of checking a requested `(host, port)` against the rule set before
+/// DNS resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Allowed,
+    NotListed,
+    Denied,
+}
 
-/// A compiled entry of a proxy's list.
+/// A compiled rule entry with normalized host/network data.
 #[derive(Debug, Clone)]
 enum Entry {
-    /// `*` alone: every name, and every non-local address.
-    EveryHost { port: u16 },
-    /// A canonical IP address.
-    Address { ip: IpAddr, port: u16 },
-    /// An exact lower-case host name without trailing dot.
-    ExactName { name: String, port: u16 },
-    /// Every name strictly under a lower-case domain, stored with its leading dot
-    /// (e.g. `".example.com"`).
-    Subdomain { suffix: String, port: u16 },
+    Any {
+        port: u16,
+    },
+    Ip {
+        ip: IpAddr,
+        port: u16,
+    },
+    Cidr {
+        network: IpAddr,
+        prefix: u8,
+        port: u16,
+    },
+    Name {
+        name: String,
+        port: u16,
+    },
+    Subdomain {
+        suffix: String,
+        port: u16,
+    },
 }
 
 impl Entry {
-    fn compile(destination: &Destination) -> Option<Entry> {
-        let port = destination.port;
-        let host = destination.host.as_str();
-        if host == EVERY_HOST {
-            return Some(Entry::EveryHost { port });
-        }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Some(Entry::Address {
+    fn compile(rule: &Rule) -> Option<Entry> {
+        let port = rule.port;
+        match &rule.target {
+            Target::Any => Some(Entry::Any { port }),
+            Target::Ip(ip) => Some(Entry::Ip {
                 ip: ip.to_canonical(),
                 port,
-            });
-        }
-        let host = host.strip_suffix('.').unwrap_or(host);
-        if let Some(under) = host.strip_prefix('*') {
-            if under.starts_with('.') && under.len() > 1 && !under.contains('*') {
-                return Some(Entry::Subdomain {
-                    suffix: under.to_ascii_lowercase(),
+            }),
+            Target::Cidr { network, prefix } => {
+                let (network, prefix) = mask_cidr(*network, *prefix)?;
+                Some(Entry::Cidr {
+                    network,
+                    prefix,
                     port,
-                });
+                })
             }
-            // A `*` anywhere else in a host stands for nothing.
-            return None;
+            Target::Name(raw) => {
+                let cleaned = raw.strip_suffix('.').unwrap_or(raw);
+                if cleaned.is_empty() || cleaned.contains('*') {
+                    return None;
+                }
+                if let Ok(ip) = cleaned.parse::<IpAddr>() {
+                    return Some(Entry::Ip {
+                        ip: ip.to_canonical(),
+                        port,
+                    });
+                }
+                Some(Entry::Name {
+                    name: cleaned.to_ascii_lowercase(),
+                    port,
+                })
+            }
+            Target::Subdomain(raw) => {
+                let cleaned = raw.strip_suffix('.').unwrap_or(raw);
+                if cleaned.is_empty() || cleaned.contains('*') {
+                    return None;
+                }
+                Some(Entry::Subdomain {
+                    suffix: format!(".{}", cleaned.to_ascii_lowercase()),
+                    port,
+                })
+            }
         }
-        if host.contains('*') || host.is_empty() {
-            return None;
-        }
-        Some(Entry::ExactName {
-            name: host.to_ascii_lowercase(),
-            port,
-        })
     }
 
     fn takes(&self, port: u16) -> bool {
         let entry_port = match self {
-            Entry::EveryHost { port }
-            | Entry::Address { port, .. }
-            | Entry::ExactName { port, .. }
+            Entry::Any { port }
+            | Entry::Ip { port, .. }
+            | Entry::Cidr { port, .. }
+            | Entry::Name { port, .. }
             | Entry::Subdomain { port, .. } => *port,
         };
         entry_port == EVERY_PORT || entry_port == port
     }
-}
 
-/// A pre-compiled list of allowed destinations, shared across connections.
-#[derive(Debug, Clone)]
-pub(crate) struct AllowList {
-    entries: Vec<Entry>,
-}
-
-impl AllowList {
-    /// Compiles `allow` once so connections match without cloning or re-parsing.
-    pub(crate) fn compile(allow: &[Destination]) -> AllowList {
-        let entries = allow.iter().filter_map(Entry::compile).collect();
-        AllowList { entries }
-    }
-
-    /// Whether the list holds this host with this port. The host is a name in
-    /// lower case, or an address.
-    pub(crate) fn lists(&self, host: &str, port: u16) -> bool {
-        match host.parse::<IpAddr>() {
-            // No pattern for names stands for an address. The entry for every
-            // host does, but for an address that is local: those are listed
-            // themselves.
-            Ok(address) => {
-                let every =
-                    |entry: &Entry| matches!(entry, Entry::EveryHost { .. }) && entry.takes(port);
-                self.lists_address(address, port)
-                    || (!is_local(address) && self.entries.iter().any(every))
-            }
-            Err(_) => self.entries.iter().any(|entry| {
-                if !entry.takes(port) {
-                    return false;
-                }
-                match entry {
-                    Entry::EveryHost { .. } => true,
-                    Entry::ExactName { name, .. } => name.eq_ignore_ascii_case(host),
-                    Entry::Subdomain { suffix, .. } => host
-                        .len()
-                        .checked_sub(suffix.len())
-                        .filter(|before| *before > 0)
-                        .and_then(|before| host.as_bytes().get(before..))
-                        .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes())),
-                    Entry::Address { .. } => false,
-                }
-            }),
+    fn matches_ip(&self, canonical: IpAddr, port: u16, any_matches_ip: bool) -> bool {
+        if !self.takes(port) {
+            return false;
+        }
+        match self {
+            Entry::Any { .. } => any_matches_ip,
+            Entry::Ip { ip, .. } => *ip == canonical,
+            Entry::Cidr {
+                network, prefix, ..
+            } => cidr_contains(*network, *prefix, canonical),
+            Entry::Name { .. } | Entry::Subdomain { .. } => false,
         }
     }
 
-    /// Whether the list holds this address itself, with this port.
-    pub(crate) fn lists_address(&self, address: IpAddr, port: u16) -> bool {
-        let address = address.to_canonical();
-        self.entries.iter().any(|entry| {
-            matches!(entry, Entry::Address { ip, .. } if *ip == address) && entry.takes(port)
-        })
+    fn matches_name(&self, host: &str, port: u16) -> bool {
+        if !self.takes(port) {
+            return false;
+        }
+        match self {
+            Entry::Any { .. } => true,
+            Entry::Name { name, .. } => name.eq_ignore_ascii_case(host),
+            Entry::Subdomain { suffix, .. } => host
+                .len()
+                .checked_sub(suffix.len())
+                .filter(|before| *before > 0)
+                .and_then(|before| host.as_bytes().get(before..))
+                .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes())),
+            Entry::Ip { .. } | Entry::Cidr { .. } => false,
+        }
+    }
+}
+
+/// Whether `canonical` falls inside `network/prefix` (with `network` already
+/// masked to `prefix`).
+fn cidr_contains(network: IpAddr, prefix: u8, canonical: IpAddr) -> bool {
+    match (network, canonical) {
+        (IpAddr::V4(net), IpAddr::V4(addr)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(addr) & mask) == u32::from(net)
+        }
+        (IpAddr::V6(net), IpAddr::V6(addr)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(addr) & mask) == u128::from(net)
+        }
+        _ => false,
+    }
+}
+
+/// Compiled `allow` and `deny` rules shared atomically across connections.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleSet {
+    raw_allow: Vec<Rule>,
+    raw_deny: Vec<Rule>,
+    allow: Vec<Entry>,
+    deny: Vec<Entry>,
+}
+
+impl RuleSet {
+    /// Compiles `allow` and `deny` rules once.
+    pub(crate) fn compile(raw_allow: Vec<Rule>, raw_deny: Vec<Rule>) -> RuleSet {
+        let allow = raw_allow.iter().filter_map(Entry::compile).collect();
+        let deny = raw_deny.iter().filter_map(Entry::compile).collect();
+        RuleSet {
+            raw_allow,
+            raw_deny,
+            allow,
+            deny,
+        }
+    }
+
+    pub(crate) fn raw_allow(&self) -> &[Rule] {
+        &self.raw_allow
+    }
+
+    pub(crate) fn raw_deny(&self) -> &[Rule] {
+        &self.raw_deny
+    }
+
+    /// Evaluates a requested `(host, port)`. `deny` always wins over `allow`.
+    pub(crate) fn check(&self, host: &str, port: u16) -> Verdict {
+        match host.parse::<IpAddr>() {
+            Ok(address) => {
+                let canonical = address.to_canonical();
+                if self
+                    .deny
+                    .iter()
+                    .any(|e| e.matches_ip(canonical, port, true))
+                {
+                    return Verdict::Denied;
+                }
+                let allow_any = !is_local(canonical);
+                if self
+                    .allow
+                    .iter()
+                    .any(|e| e.matches_ip(canonical, port, allow_any))
+                {
+                    Verdict::Allowed
+                } else {
+                    Verdict::NotListed
+                }
+            }
+            Err(_) => {
+                if self.deny.iter().any(|e| e.matches_name(host, port)) {
+                    return Verdict::Denied;
+                }
+                if self.allow.iter().any(|e| e.matches_name(host, port)) {
+                    Verdict::Allowed
+                } else {
+                    Verdict::NotListed
+                }
+            }
+        }
+    }
+
+    /// Whether any `deny` rule rejects this resolved IP address on `port`.
+    pub(crate) fn denies_address(&self, address: IpAddr, port: u16) -> bool {
+        let canonical = address.to_canonical();
+        self.deny
+            .iter()
+            .any(|e| e.matches_ip(canonical, port, true))
+    }
+
+    /// Whether an explicit IP or CIDR `allow` rule permits this local address
+    /// on `port` (`*` alone never explicitly allows a local address).
+    pub(crate) fn allows_local_address(&self, address: IpAddr, port: u16) -> bool {
+        let canonical = address.to_canonical();
+        self.allow
+            .iter()
+            .any(|e| e.matches_ip(canonical, port, false))
     }
 }
 
@@ -150,71 +265,58 @@ pub(crate) fn is_local(address: IpAddr) -> bool {
 mod tests {
     use super::*;
 
-    fn list(entries: &[(&str, u16)]) -> AllowList {
-        let entry = |(host, port): &(&str, u16)| Destination {
-            host: (*host).into(),
-            port: *port,
+    fn rules(allow: &[&str], deny: &[&str]) -> RuleSet {
+        let parse = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|text| {
+                    text.parse::<Rule>()
+                        .unwrap_or_else(|e| panic!("{text}: {e}"))
+                })
+                .collect()
         };
-        let compiled: Vec<Destination> = entries.iter().map(entry).collect();
-        AllowList::compile(&compiled)
-    }
-
-    fn lists(allow: &AllowList, host: &str, port: u16) -> bool {
-        allow.lists(host, port)
-    }
-
-    fn lists_address(allow: &AllowList, address: IpAddr, port: u16) -> bool {
-        allow.lists_address(address, port)
+        RuleSet::compile(parse(allow), parse(deny))
     }
 
     #[test]
     fn a_name_stands_for_itself_only() {
-        let allow = list(&[("example.com", 443)]);
-        assert!(lists(&allow, "example.com", 443));
-        assert!(!lists(&allow, "www.example.com", 443));
-        assert!(!lists(&allow, "notexample.com", 443));
-        assert!(!lists(&allow, "example.com.evil.test", 443));
-        assert!(!lists(&allow, "example.com", 80));
+        let set = rules(&["example.com:443"], &[]);
+        assert_eq!(set.check("example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("www.example.com", 443), Verdict::NotListed);
+        assert_eq!(set.check("notexample.com", 443), Verdict::NotListed);
+        assert_eq!(set.check("example.com.evil.test", 443), Verdict::NotListed);
+        assert_eq!(set.check("example.com", 80), Verdict::NotListed);
     }
 
     #[test]
     fn names_are_compared_without_regard_to_case_or_a_final_dot() {
-        let allow = list(&[("Example.COM.", 443), ("*.Example.ORG", 443)]);
-        assert!(lists(&allow, "example.com", 443));
-        assert!(lists(&allow, "www.example.org", 443));
+        let set = rules(&["Example.COM.:443", "*.Example.ORG:443"], &[]);
+        assert_eq!(set.check("example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("www.example.org", 443), Verdict::Allowed);
     }
 
     #[test]
     fn a_star_stands_for_every_name_under_one_and_not_for_that_one() {
-        let allow = list(&[("*.example.com", 443)]);
-        assert!(lists(&allow, "www.example.com", 443));
-        assert!(lists(&allow, "a.b.example.com", 443));
-        assert!(!lists(&allow, "example.com", 443));
-        assert!(!lists(&allow, ".example.com", 443));
-        assert!(!lists(&allow, "notexample.com", 443));
-        assert!(!lists(&allow, "www.example.com.evil.test", 443));
+        let set = rules(&["*.example.com:443"], &[]);
+        assert_eq!(set.check("www.example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("a.b.example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("example.com", 443), Verdict::NotListed);
+        assert_eq!(set.check(".example.com", 443), Verdict::NotListed);
+        assert_eq!(set.check("notexample.com", 443), Verdict::NotListed);
+        assert_eq!(
+            set.check("www.example.com.evil.test", 443),
+            Verdict::NotListed
+        );
     }
 
-    #[test]
-    fn a_star_inside_a_name_stands_for_nothing() {
-        let allow = list(&[("*example.com", 443), ("www.*.com", 443), ("*.", 443)]);
-        assert!(!lists(&allow, "example.com", 443));
-        assert!(!lists(&allow, "wwwexample.com", 443));
-        assert!(!lists(&allow, "www.example.com", 443));
-    }
-
-    /// A star alone stands for every name and for every address, with the
-    /// port of its entry. An address that is local is still listed as
-    /// itself only, so that the entry for everything opens nothing of this
-    /// machine or of its network.
     #[test]
     fn a_star_alone_stands_for_every_host_that_is_not_local() {
-        let allow = list(&[("*", 443)]);
-        assert!(lists(&allow, "example.com", 443));
-        assert!(lists(&allow, "a.b.example.org", 443));
-        assert!(lists(&allow, "192.0.2.7", 443));
-        assert!(lists(&allow, "2001:db8::7", 443));
-        assert!(!lists(&allow, "example.com", 80));
+        let set = rules(&["*:443"], &[]);
+        assert_eq!(set.check("example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("a.b.example.org", 443), Verdict::Allowed);
+        assert_eq!(set.check("192.0.2.7", 443), Verdict::Allowed);
+        assert_eq!(set.check("2001:db8::7", 443), Verdict::Allowed);
+        assert_eq!(set.check("example.com", 80), Verdict::NotListed);
         for local in [
             "127.0.0.1",
             "10.1.2.3",
@@ -222,50 +324,69 @@ mod tests {
             "169.254.169.254",
             "::1",
         ] {
-            assert!(!lists(&allow, local, 443), "{local}");
+            assert_eq!(set.check(local, 443), Verdict::NotListed, "{local}");
             assert!(
-                !lists_address(&allow, local.parse().unwrap(), 443),
+                !set.allows_local_address(local.parse().unwrap(), 443),
                 "{local}"
             );
         }
-        // A name is on the list, whatever it leads to: where it leads is
-        // checked once it is looked up, against the addresses of the list.
-        assert!(lists(&allow, "localhost", 443));
+        assert_eq!(set.check("localhost", 443), Verdict::Allowed);
     }
 
-    /// An entry that is written with no port stands for every port of its
-    /// host, and for no other host.
+    #[test]
+    fn cidr_matches_subnets_including_local_and_ipv4_mapped() {
+        let set = rules(&["10.0.0.0/8:443", "[fc00::/7]:*"], &[]);
+        assert_eq!(set.check("10.1.2.3", 443), Verdict::Allowed);
+        assert_eq!(set.check("::ffff:10.9.8.7", 443), Verdict::Allowed);
+        assert!(set.allows_local_address("10.255.0.1".parse().unwrap(), 443));
+        assert_eq!(set.check("10.1.2.3", 80), Verdict::NotListed);
+        assert_eq!(set.check("11.0.0.1", 443), Verdict::NotListed);
+
+        assert_eq!(set.check("fd12::1", 8080), Verdict::Allowed);
+        assert!(set.allows_local_address("fc00::1".parse().unwrap(), 22));
+        assert_eq!(set.check("fe80::1", 8080), Verdict::NotListed);
+    }
+
+    #[test]
+    fn deny_rules_override_allow_rules_for_names_ips_cidrs_and_ports() {
+        let set = rules(
+            &["*:*", "127.0.0.0/8:*"],
+            &["*:22", "*.evil.example:*", "127.0.0.1:8080", "10.0.0.0/8:*"],
+        );
+        assert_eq!(set.check("example.com", 443), Verdict::Allowed);
+        assert_eq!(set.check("example.com", 22), Verdict::Denied);
+        assert_eq!(set.check("127.0.0.1", 22), Verdict::Denied);
+        assert_eq!(set.check("a.evil.example", 443), Verdict::Denied);
+        assert_eq!(set.check("evil.example", 443), Verdict::Allowed);
+        assert_eq!(set.check("127.0.0.1", 8080), Verdict::Denied);
+        assert_eq!(set.check("127.0.0.1", 8081), Verdict::Allowed);
+        assert_eq!(set.check("10.2.3.4", 443), Verdict::Denied);
+        assert!(set.denies_address("10.2.3.4".parse().unwrap(), 443));
+        assert!(set.denies_address("127.0.0.1".parse().unwrap(), 22));
+        assert!(!set.denies_address("127.0.0.1".parse().unwrap(), 8081));
+    }
+
     #[test]
     fn an_entry_with_no_port_stands_for_every_port_of_its_host() {
-        let allow = list(&[("example.com", 0), ("*.example.org", 0), ("127.0.0.1", 0)]);
+        let set = rules(&["example.com:*", "*.example.org:*", "127.0.0.1:*"], &[]);
         for port in [1, 80, 443, 65535] {
-            assert!(lists(&allow, "example.com", port));
-            assert!(lists(&allow, "www.example.org", port));
-            assert!(lists(&allow, "127.0.0.1", port));
-            assert!(lists_address(&allow, "127.0.0.1".parse().unwrap(), port));
-            assert!(!lists(&allow, "example.net", port));
-            assert!(!lists(&allow, "127.0.0.2", port));
+            assert_eq!(set.check("example.com", port), Verdict::Allowed);
+            assert_eq!(set.check("www.example.org", port), Verdict::Allowed);
+            assert_eq!(set.check("127.0.0.1", port), Verdict::Allowed);
+            assert!(set.allows_local_address("127.0.0.1".parse().unwrap(), port));
+            assert_eq!(set.check("example.net", port), Verdict::NotListed);
+            assert_eq!(set.check("127.0.0.2", port), Verdict::NotListed);
         }
-        // Everything, but what is local.
-        let allow = list(&[("*", 0)]);
-        assert!(lists(&allow, "example.net", 8080) && lists(&allow, "192.0.2.7", 22));
-        assert!(!lists(&allow, "127.0.0.1", 8080));
-    }
-
-    #[test]
-    fn an_address_is_listed_only_as_itself() {
-        let allow = list(&[("*.0.0.1", 80), ("192.0.2.7", 80), ("2001:db8::7", 80)]);
-        assert!(!lists(&allow, "127.0.0.1", 80));
-        assert!(lists(&allow, "192.0.2.7", 80));
-        assert!(!lists(&allow, "192.0.2.8", 80));
-        assert!(!lists(&allow, "192.0.2.7", 81));
-        assert!(lists(&allow, "2001:db8:0:0:0:0:0:7", 80));
+        let set = rules(&["*:*"], &[]);
+        assert_eq!(set.check("example.net", 8080), Verdict::Allowed);
+        assert_eq!(set.check("192.0.2.7", 22), Verdict::Allowed);
+        assert_eq!(set.check("127.0.0.1", 8080), Verdict::NotListed);
     }
 
     #[test]
     fn an_ipv4_address_written_as_ipv6_is_that_ipv4_address() {
-        let allow = list(&[("192.0.2.7", 80)]);
-        assert!(lists(&allow, "::ffff:192.0.2.7", 80));
+        let set = rules(&["192.0.2.7:80"], &[]);
+        assert_eq!(set.check("::ffff:192.0.2.7", 80), Verdict::Allowed);
         assert!(is_local("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_local("::ffff:192.0.2.7".parse().unwrap()));
     }

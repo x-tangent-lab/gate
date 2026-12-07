@@ -7,8 +7,8 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 use crate::proxy::{Buffered, ClientStream};
-use crate::text::{Host, host_and_port, name};
-use crate::{Destination, Refusal};
+use crate::text::{Host, base64_encode, host_and_port, name};
+use crate::{Credentials, Destination, Refusal};
 
 /// A request is given up once more than this many bytes have come without
 /// its end.
@@ -60,13 +60,36 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
         Some(Refusal::NotATunnel) => {
             b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nContent-Length: 0\r\n\r\n"
         }
-        Some(Refusal::NotListed | Refusal::Local) => {
+        Some(Refusal::NotListed | Refusal::Denied | Refusal::Local) => {
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
         }
         Some(Refusal::Unreachable(_)) => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
     };
     // A client that has left needs no answer.
     let _ = client.write_all(answer);
+}
+
+/// Builds a `Proxy-Authorization: Basic ...` header line (including trailing
+/// `\r\n`) for an upstream HTTP proxy.
+pub(crate) fn proxy_authorization(creds: &Credentials) -> String {
+    let raw = format!("{}:{}", creds.username, creds.password);
+    let encoded = base64_encode(raw.as_bytes());
+    format!("Proxy-Authorization: Basic {encoded}\r\n")
+}
+
+/// Inserts `Proxy-Authorization: Basic ...` into an already-formatted
+/// proxy-form HTTP request head (ending in `\r\n\r\n`).
+pub(crate) fn with_proxy_authorization(page: &[u8], creds: &Credentials) -> Vec<u8> {
+    let header = proxy_authorization(creds);
+    let mut out = Vec::with_capacity(page.len() + header.len());
+    if let Some(prefix) = page.strip_suffix(b"\r\n") {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    } else {
+        out.extend_from_slice(page);
+    }
+    out
 }
 
 /// Reads an upstream HTTP proxy's `CONNECT` response head up to `\r\n\r\n`
