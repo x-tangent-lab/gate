@@ -56,9 +56,10 @@ What it must not know:
 ### A request of HTTP
 
 - A request ends with an empty line. The gate reads up to that line and no further.
-- The gate gives a request up once more than 8192 bytes have come without that end.
-- A request is text. Its first line is a method, a target and a version, with one space between them. The version is `HTTP/1.0` or `HTTP/1.1`.
-- A request that is not so cannot be read: bytes that are not text, a first line that is not three words or that has two spaces together, another version.
+- The gate gives a request up once 8192 bytes have come without that end (a whole request including its final empty line is at most 8192 bytes).
+- A request is text. Its first line is a method (an HTTP token), a target and a version, with one space between them. The version is `HTTP/1.0` or `HTTP/1.1`.
+- Each header line is separated by `\r\n`, holds no bare `\r` or `\n`, and starts with a valid HTTP token name followed by `:`, or with a space or tab continuing a preceding header (never as the first header line).
+- A request that is not so cannot be read: bytes that are not text, bare `\r` or `\n`, a first line that is not three words or has two spaces together, an invalid method or header name, a leading continuation line, or another version.
 - The method `CONNECT` makes it a request to connect. Any other method makes it a request for a page.
 
 ### A request to connect
@@ -66,7 +67,7 @@ What it must not know:
 - The target of a request to connect is a host, a colon and a port, as in `CONNECT example.com:443 HTTP/1.1`. This is what a program sends when `HTTPS_PROXY` names the proxy.
 - The port is written with digits only, and is from 1 to 65535.
 - The host is a name, an IPv4 address, or an IPv6 address between brackets.
-- A name is made of the letters of ASCII, digits, `-`, `.` and `_`. It is not empty and has at most 253 characters. The gate drops a final dot and puts the name in lower case.
+- A name is made of the letters of ASCII, digits, `-`, `.` and `_`, with no empty labels. It is not empty and has at most 253 characters. The gate drops a final dot and puts the name in lower case. Non-canonical numeric IPv4 notations (such as `127.1`, `0177.0.0.1`, `0x7f000001`, or `2130706433`) are refused as unreadable.
 - An IPv6 address is put in its usual form: `[2001:DB8:0:0::7]:80` asks for the address `2001:db8::7`.
 - A target that is none of this cannot be read:
   - one with no host or no port;
@@ -90,7 +91,8 @@ What it must not know:
 - The gate passes the request on to the destination before anything else, as the server of the page takes it:
   - The first line has the method and the version that the client wrote, and the path in the place of the address. A page with no path has the path `/`. A `?` that follows the host directly comes after that `/`.
   - A `Host` header comes next. It holds the host that the address names, as the address writes it, with its port when it has one. What the client wrote for one is dropped, so that a request cannot be for another site than the one that was let through.
-  - The client's headers follow in their order, without the ones that were for the proxy: `host`, `connection`, `keep-alive`, `proxy-connection` and `proxy-authorization`, in capitals or not. A line that starts with a space or a tab goes on with the header before it, and is kept or dropped with it.
+  - The client's headers follow in their order, without the ones that were for the proxy: `host`, `connection`, `keep-alive`, `proxy-connection`, `proxy-authorization`, and any header nominated by `Connection`, in capitals or not. A line that starts with a space or a tab goes on with the header before it, and is kept or dropped with it.
+  - A path with ASCII control characters or whitespace cannot be read.
   - `Connection: close` comes last, then the empty line.
 - That server answers the client itself, and closes: a connection carries one such request.
 - What follows the head of the request, such as the body of a `POST`, is copied to the destination with the bytes of the connection.
@@ -100,7 +102,7 @@ What it must not know:
 
 - The gate speaks version 5 of SOCKS (RFC 1928).
 - The client first offers the ways it has to say who it is. The gate takes one way only, the one that asks for nothing. It answers with the bytes 5 and 0, and reads the request.
-- A client that does not offer that way is answered with the bytes 5 and `0xff`, then with the reply to a request that cannot be read, and is closed.
+- A client that does not offer that way is answered with the bytes 5 and `0xff` and closed immediately (RFC 1928 §3).
 - The request names its destination by an IPv4 address, by an IPv6 address, or by a name. A name is read as one of HTTP is: the same characters, at most 253 of them, put in lower case.
 - Of what a client can ask for, the gate does one thing: connect. A request for anything else, such as to listen for a connection, is refused as one that names no destination.
 - A request with another version, another kind of address, a name that is not one, or the port 0 cannot be read.
@@ -163,7 +165,7 @@ What it must not know:
 - The list decides first. What it does not hold is refused, and never reaches the other proxy.
 - The gate looks the name of the other proxy up, and tries each of its addresses, each with `connect_limit`. The other proxy is reached wherever it is, on the list or not.
 - When the other proxy cannot be reached, the destination is not reachable.
-- For a request to connect, of HTTP or of SOCKS, the gate sends the other proxy a `CONNECT` for the destination. It then waits for the answer, for up to `connect_limit` more. Any status in the 200s opens the way.
+- For a request to connect, of HTTP or of SOCKS, the gate sends the other proxy a `CONNECT` for the destination. It then waits for the answer, for up to `connect_limit` more. Any `HTTP/1.0` or `HTTP/1.1` status line with a 3-digit status in the 200s opens the way.
 - Any other status makes the destination not reachable, and the error says "the proxy it goes out through answered" and the status. No whole answer in time makes it not reachable too, and the error says "the proxy it goes out through said nothing".
 - A request for a page is not asked for first. It goes on to the other proxy as a proxy takes it, with the address of the page in the place of the path, and that proxy answers the client. The gate reports the connection as let through, whatever that proxy answers.
 - The other proxy looks the names up, so the gate cannot see which address a name leads to. A name on the list is let through whatever it leads to.
@@ -328,109 +330,7 @@ gate serve [<file> | <operation>]...
 
 **Examples**
 
-The README holds two examples, each as a file with its commands and with the same done with the library. The tests run the code alone. The files and the commands are copied here as they are. A line that starts with `$` is typed in a shell, in the folder that holds the file. The destinations are servers on the loopback. The commands use `python3` for a web server, and `curl` for a client.
-
-Let the destinations of a list through, and refuse the rest:
-
-```toml
-# gate.toml
-listen = "127.0.0.1:3129"
-
-[proxy]
-# A web server of this machine, by its address and by a name that leads to
-# it. An address of this machine is reached only when the list holds that
-# address itself, whichever name a client asks for. Then one name, and every
-# name under another, both on port 443 alone.
-allow = ["127.0.0.1:8733", "localhost:8733", "example.com:443", "*.example.net:443"]
-```
-
-The gate serves three kinds of client on one port. With `-p`, `curl` asks for a connection, as a program does for an `https` address when `HTTPS_PROXY` names the proxy. Without it, `curl` asks for the page itself, as a program does for an `http` address when `HTTP_PROXY` names the proxy. With `--socks5-hostname`, it speaks SOCKS 5 and leaves names to the gate. Each gets the page.
-
-Then four requests that the list does not hold: a page and a connection of SOCKS for another name, a connection to another name, and one to a listed name on another port. The name `localhost` is let through, since its address is listed too.
-
-Operations start two more gates from the same file. One has `localhost` alone on its list: it refuses it, since that name leads to this machine and its address is not listed. The other goes out through the first, as a gate does on a host that reaches nothing by itself.
-
-Last, the lines that the first gate printed, sorted by the number of their connection. Each connection that was let through also says, when it ends, how many bytes it carried each way, which depends on the versions of `curl` and of `python3`: one such line is cut short here, and the others are left out.
-
-```console
-$ echo "a page of the server" > page.txt
-$ python3 -m http.server --bind 127.0.0.1 8733 > /dev/null 2>&1 & server=$!
-$ until curl -sf -o /dev/null http://127.0.0.1:8733/; do sleep 0.1; done
-$ gate serve gate.toml > reports.txt & gate=$!
-$ until grep -q listening reports.txt; do sleep 0.1; done
-$ curl -sf -p -x 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
-a page of the server
-$ curl -sf -x 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
-a page of the server
-$ curl -sf --socks5-hostname 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
-a page of the server
-$ curl -s -o /dev/null -w '%{http_code}\n' -x 127.0.0.1:3129 http://example.org/
-403
-$ curl -s --socks5-hostname 127.0.0.1:3129 http://example.org/ || echo refused
-refused
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://example.org:443/
-403
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://example.com:80/
-403
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://localhost:8733/
-200
-$ gate serve gate.toml listen=127.0.0.1:3130 'proxy.allow=["localhost:8733"]' > alone.txt & alone=$!
-$ until grep -q listening alone.txt; do sleep 0.1; done
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3130 http://localhost:8733/
-403
-$ gate serve gate.toml listen=127.0.0.1:3131 proxy.through=127.0.0.1:3129 > inside.txt & inside=$!
-$ until grep -q listening inside.txt; do sleep 0.1; done
-$ curl -sf -p -x 127.0.0.1:3131 http://127.0.0.1:8733/page.txt
-a page of the server
-$ until grep -q "^9 ended" reports.txt; do sleep 0.1; done
-$ grep -v ended reports.txt | sort -n
-listening on 127.0.0.1:3129
-1 allowed 127.0.0.1:8733
-2 allowed 127.0.0.1:8733
-3 allowed 127.0.0.1:8733
-4 refused example.org:80 not listed
-5 refused example.org:80 not listed
-6 refused example.org:443 not listed
-7 refused example.com:80 not listed
-8 allowed localhost:8733
-9 allowed 127.0.0.1:8733
-$ grep "^1 ended" reports.txt | cut -d " " -f 1-4
-1 ended 127.0.0.1:8733 sent
-$ kill $server $gate $alone $inside
-```
-
-Learn what a program needs, then hold it to that:
-
-```toml
-# learn.toml
-listen = "127.0.0.1:3135"
-
-[proxy]
-# Every host that is not on this machine or on a private network, with every
-# port. Then this machine's loopback, which the first entry does not stand
-# for, with every port too.
-allow = ["*:*", "127.0.0.1:*"]
-```
-
-A program is run once behind a gate that lets everything through, and what the gate prints is the list that the program needs. Here the program asks for a web server of this machine. Then the file is given that list alone: the gate takes it within a second or so, while it serves and without ending a connection, and from then on refuses the rest.
-
-```console
-$ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & server=$!
-$ until curl -sf -o /dev/null http://127.0.0.1:8741/; do sleep 0.1; done
-$ gate serve learn.toml > asked.txt & gate=$!
-$ until grep -q listening asked.txt; do sleep 0.1; done
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
-200
-$ grep allowed asked.txt
-1 allowed 127.0.0.1:8741
-$ sed -i 's/^allow = .*/allow = ["127.0.0.1:8741"]/' learn.toml
-$ until grep -q "list read again" asked.txt; do sleep 0.1; done
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
-200
-$ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8742/
-403
-$ kill $server $gate
-```
+The two worked examples (TOML files, shell commands, and folded library code) live in `README.md`, which is the single place for them. `cargo test` runs the library examples as documentation tests.
 
 ## Requirements and limits
 
@@ -482,6 +382,7 @@ The tests need no internet: the proxies and the destinations are on the loopback
 
 ## Decisions
 
+- **Harden proxy engine and pre-compile the allowlist.** On 7 December 2026 the owner approved fixing strict HTTP request size and header/smuggling validation, rejecting non-canonical numeric IPv4 notations, fixing upstream `CONNECT` status parsing, closing immediately on SOCKS 5 auth rejection per RFC 1928 §3, retrying `EINTR` during protocol detection, pre-compiling the allowlist behind `RwLock<Arc<_>>`, and deduplicating README examples out of `SPEC.md`.
 - **The library is frozen.** Nothing in it changes without the owner's yes: not to fix a bug, not to add a feature. Whoever finds something wrong or missing says what it is and what the change would be, and waits. This is the owner's rule of 26 November 2026: "those libraries should be stable from now on. do not make a change to those libraries without my approval (bug fixing, adding feature, etc)".
 - **The crate is called `gate`.** It was `relay` until 7 December 2026. The owner asked "how should we rename relay ?", was proposed `gate`, and answered: "ok, let's use gate". The crate, its library, its command and the type of what serves took the name. Nothing else changed: the proxy, the keys of a description and the lines of a report are as they were.
 - **An independent library.** Another project could use it, so it is a solution of its own, with its own tests, and it knows nothing of the projects that use it. The owner's rule, in `AGENTS.md`.
