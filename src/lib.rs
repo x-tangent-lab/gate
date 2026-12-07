@@ -16,12 +16,12 @@ use std::net::{IpAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wire::Serving;
 use wire::vsock::VsockListener;
 
-pub use text::NotADestination;
+pub use text::{NotADestination, NotARule, NotAnUpstream};
 pub use wire::Stats;
 pub use wire::tcp::Keepalive;
 pub use wire::vsock;
@@ -35,26 +35,12 @@ pub(crate) const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// Default maximum number of concurrent connections served at the same time.
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
-/// A host and a port.
+/// A concrete destination: a validated host (name or IP address) and a
+/// non-zero port (`1..=65535`).
 ///
-/// In the list of a [`Proxy`], the host is one of:
-///
-/// - a name, such as `example.com`, which stands for itself only;
-/// - `*.` and a name, such as `*.example.com`, which stands for every name
-///   under that one, and not for the name itself;
-/// - an address, such as `192.0.2.7` or `2001:db8::7`;
-/// - `*` alone, which stands for every name, and for every address but the
-///   ones that are on this machine or on a private network. Those are on
-///   a list as themselves only.
-///
-/// Names are compared without regard to case.
-///
-/// As text it is the host, a colon and the port, such as `example.com:443`,
-/// with an IPv6 address between brackets, such as `[2001:db8::7]:443`.
-///
-/// In a list, an entry may stand for more than one destination. A host of
-/// `*` alone stands for every host, and a port of [`EVERY_PORT`], which is
-/// written `*`, for every port: `example.com:*`, `*:443`, `*:*`.
+/// As text it is `host:port`, with an IPv6 address in brackets
+/// (`[2001:db8::7]:443`). Wildcards and port `0` are rejected; use [`Rule`]
+/// for allow/deny patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
@@ -63,12 +49,170 @@ pub struct Destination {
     pub port: u16,
 }
 
-/// The port of an entry of a list that stands for every port. No
+/// The port of a [`Rule`] that stands for every port (`*` as text). No
 /// connection is ever asked for with it.
 pub const EVERY_PORT: u16 = 0;
 
-/// An HTTP and SOCKS 5 proxy that lets connections through to the destinations
-/// on its list, and refuses the rest.
+/// What host, IP, CIDR subnet, or wildcard a [`Rule`] matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// `*`: every domain name, and every non-local IP address (in `deny`,
+    /// matches every host including local addresses).
+    Any,
+    /// An exact lower-case domain name without trailing dot, e.g. `example.com`.
+    Name(String),
+    /// Every name strictly under a lower-case domain, e.g. `*.example.com`
+    /// stores `"example.com"`.
+    Subdomain(String),
+    /// A single canonical IP address, e.g. `192.0.2.7` or `2001:db8::7`.
+    Ip(IpAddr),
+    /// An IPv4 or IPv6 CIDR subnet, e.g. `10.0.0.0/8` or `fc00::/7`.
+    Cidr { network: IpAddr, prefix: u8 },
+}
+
+/// A validated entry in a [`Proxy`]'s `allow` or `deny` list.
+///
+/// As text: `example.com:443`, `*.example.com:*`, `192.0.2.7:80`,
+/// `[2001:db8::7]:443`, `10.0.0.0/8:443`, `[fc00::/7]:*`, `*:443`, or `*:*`.
+/// Malformed patterns are rejected at parse time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+pub struct Rule {
+    pub target: Target,
+    /// Specific port (`1..=65535`), or [`EVERY_PORT`] (`0`, written `*`).
+    pub port: u16,
+}
+
+impl From<Destination> for Rule {
+    fn from(destination: Destination) -> Rule {
+        let target = match destination.host.parse::<IpAddr>() {
+            Ok(ip) => Target::Ip(ip.to_canonical()),
+            Err(_) => Target::Name(
+                destination
+                    .host
+                    .strip_suffix('.')
+                    .unwrap_or(&destination.host)
+                    .to_ascii_lowercase(),
+            ),
+        };
+        Rule {
+            target,
+            port: destination.port,
+        }
+    }
+}
+
+/// Protocol spoken with an upstream proxy in [`Upstream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum UpstreamScheme {
+    /// Upstream HTTP proxy (`http://` or bare `host:port`).
+    Http,
+    /// Upstream SOCKS 5 proxy with local DNS resolution (`socks5://`).
+    Socks5,
+    /// Upstream SOCKS 5 proxy with remote DNS resolution (`socks5h://`).
+    Socks5h,
+}
+
+/// Username and password credentials for an [`Upstream`] proxy.
+///
+/// The password is redacted in [`fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Another proxy that a [`Gate`] forwards allowed connections through.
+///
+/// As text: `host:port`, `http://[user:pass@]host:port`,
+/// `socks5h://[user:pass@]host:port`, or `socks5://[user:pass@]host:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+pub struct Upstream {
+    pub scheme: UpstreamScheme,
+    pub destination: Destination,
+    pub credentials: Option<Credentials>,
+}
+
+/// Protocol spoken by a client connecting to a [`Gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Protocol {
+    /// HTTP `CONNECT host:port` tunnel request.
+    HttpConnect,
+    /// Plain HTTP forward-proxy page request (`GET http://...`).
+    Http,
+    /// SOCKS 5 `CONNECT` request (RFC 1928).
+    Socks5,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Protocol::HttpConnect => formatter.write_str("connect"),
+            Protocol::Http => formatter.write_str("http"),
+            Protocol::Socks5 => formatter.write_str("socks5"),
+        }
+    }
+}
+
+/// Parsed client proxy request passed to a caller's custom policy hook in
+/// [`serve_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// Monotonic connection number assigned on accept (starting at 1).
+    pub connection: u64,
+    /// Client peer address when available (e.g. TCP or vsock address).
+    pub peer: Option<&'a str>,
+    /// Proxy protocol spoken by the client.
+    pub protocol: Protocol,
+    /// Concrete destination the client asked to reach.
+    pub destination: &'a Destination,
+}
+
+/// Optional per-connection transport overrides returned by [`Decision::AllowWith`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Overrides {
+    /// `Some(idle)` overrides `Proxy::idle_limit` for this connection (`Some(None)` disables it).
+    pub idle_limit: Option<Option<Duration>>,
+    /// Overrides `Proxy::max_duration` for this connection.
+    pub max_duration: Option<Duration>,
+    /// Overrides `Proxy::max_bytes` for this connection.
+    pub max_bytes: Option<u64>,
+    /// Overrides `Proxy::keepalive` for this connection.
+    pub keepalive: Option<Keepalive>,
+}
+
+/// Decision returned by a caller's policy callback in [`serve_with`].
+#[derive(Debug)]
+pub enum Decision {
+    /// Allow the destination using the proxy's default transport limits.
+    Allow,
+    /// Allow the destination with per-connection transport overrides.
+    AllowWith(Overrides),
+    /// Refuse the connection immediately with this reason.
+    Refuse(Refusal),
+    /// Fall through to the built-in `allow` and `deny` rule lists on the [`Gate`].
+    Defer,
+}
+
+/// An HTTP and SOCKS 5 proxy that lets connections through when permitted by
+/// its rules (or custom policy), and refuses the rest.
 ///
 /// A client asks to connect to a destination with `CONNECT host:port` (as when
 /// `HTTPS_PROXY` names the proxy), asks for a page over plain HTTP by the
@@ -79,19 +223,16 @@ pub const EVERY_PORT: u16 = 0;
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct Proxy {
-    /// The destinations it lets connections through to.
+    /// Rules specifying destinations allowed through.
     ///
     /// A name is looked up on the gate's side. An address on this machine or
-    /// on a private network is reached only when the list holds that address
-    /// itself, whether the client asked for it by address or by a name that
-    /// leads to it. A listed name can then not be pointed at a service that
-    /// only this machine or its network should reach.
-    ///
-    /// Those addresses are, over IPv4, the loopback, the private, shared and
-    /// link-local ranges, `0.0.0.0/8`, multicast and broadcast, and over
-    /// IPv6, the loopback, the unspecified address, and the unique local,
-    /// link-local and multicast ranges.
-    pub allow: Vec<Destination>,
+    /// on a private network is reached only when an explicit IP or CIDR rule
+    /// in `allow` matches it, never via `*`.
+    pub allow: Vec<Rule>,
+    /// Rules specifying destinations explicitly denied. Any matching `deny`
+    /// rule overrides `allow`, both on the requested host and on resolved IPs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deny: Vec<Rule>,
     /// How long a client may take to send its request.
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     #[cfg_attr(feature = "serde", serde(default = "read::request_limit"))]
@@ -132,22 +273,17 @@ pub struct Proxy {
     /// Optional local IP address to bind outbound TCP connections to.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source: Option<IpAddr>,
-    /// Another HTTP proxy to go out through, for a gate that reaches
-    /// nothing by itself. Each destination that is let through is asked of
-    /// that proxy, which looks its name up and connects to it. `None`
-    /// connects to the destinations themselves.
-    ///
-    /// The other proxy is reached wherever it is, on the list or not. The
-    /// gate then cannot see which address a name leads to, so a name on
-    /// the list is let through whatever it leads to.
+    /// Another HTTP or SOCKS 5 proxy to go out through, for a gate that
+    /// reaches nothing by itself. `None` connects to destinations directly.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub through: Option<Destination>,
+    pub through: Option<Upstream>,
 }
 
 impl Default for Proxy {
     fn default() -> Proxy {
         Proxy {
             allow: Vec::new(),
+            deny: Vec::new(),
             request_limit: DEFAULT_REQUEST_LIMIT,
             connect_limit: DEFAULT_CONNECT_LIMIT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -168,6 +304,12 @@ pub struct Report {
     /// The number of the connection. The gate numbers them from 1, in the
     /// order it accepted them.
     pub connection: u64,
+    /// Client peer address when available (e.g. TCP or vsock address).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub peer: Option<String>,
+    /// Proxy protocol spoken by the client, when determined.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub protocol: Option<Protocol>,
     /// The destination the connection asked for, or `None` when its request
     /// could not be read.
     pub destination: Option<Destination>,
@@ -180,7 +322,12 @@ pub struct Report {
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Event {
     /// It was let through to its destination. An [`Event::Ended`] follows.
-    Allowed,
+    Allowed {
+        /// The resolved IP address dialed when known locally (`None` when
+        /// delegated to an upstream proxy with remote name resolution).
+        #[cfg_attr(feature = "serde", serde(default))]
+        resolved: Option<IpAddr>,
+    },
     /// It was not let through, and was closed.
     Refused(Refusal),
     /// It has ended, after carrying this many bytes.
@@ -189,6 +336,9 @@ pub enum Event {
         sent: u64,
         /// From the destination to the client.
         received: u64,
+        /// Elapsed time from when the connection was allowed until it ended.
+        #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
+        duration: Duration,
     },
 }
 
@@ -203,10 +353,12 @@ pub enum Refusal {
     /// It named no destination: it asked neither to connect to one, nor
     /// for a page over plain HTTP by the address of the page.
     NotATunnel,
-    /// Its destination is not on the list.
+    /// Its destination is not on the allow list.
     NotListed,
+    /// Its destination was explicitly denied by a `deny` rule or custom policy.
+    Denied,
     /// Its destination is on the list, but every address it leads to is on
-    /// this machine or on a private network, and is not on the list itself.
+    /// this machine or on a private network, and is not explicitly allowed.
     Local,
     /// Its destination could not be reached. As data, the error is what it
     /// says: one that is read back says the same, and has no kind.
@@ -226,9 +378,9 @@ impl fmt::Display for Report {
         let asked = self.destination.as_ref().map(Destination::to_string);
         let asked = asked.as_deref().unwrap_or("-");
         match &self.event {
-            Event::Allowed => write!(formatter, "{connection} allowed {asked}"),
+            Event::Allowed { .. } => write!(formatter, "{connection} allowed {asked}"),
             Event::Refused(why) => write!(formatter, "{connection} refused {asked} {why}"),
-            Event::Ended { sent, received } => write!(
+            Event::Ended { sent, received, .. } => write!(
                 formatter,
                 "{connection} ended {asked} sent {sent} received {received}"
             ),
@@ -242,14 +394,16 @@ impl fmt::Display for Refusal {
             Refusal::Unreadable => formatter.write_str("unreadable request"),
             Refusal::NotATunnel => formatter.write_str("not a request for a destination"),
             Refusal::NotListed => formatter.write_str("not listed"),
+            Refusal::Denied => formatter.write_str("denied"),
             Refusal::Local => formatter.write_str("local address not listed"),
             Refusal::Unreachable(error) => write!(formatter, "unreachable: {error}"),
         }
     }
 }
 
-/// A listening stream socket that [`serve`] can accept proxy clients from:
-/// [`TcpListener`], [`UnixListener`], or [`vsock::VsockListener`].
+/// A listening stream socket that [`serve`] and [`serve_with`] can accept
+/// proxy clients from: [`TcpListener`], [`UnixListener`], or
+/// [`vsock::VsockListener`].
 pub trait Listener: sealed::Listen {}
 
 impl Listener for TcpListener {}
@@ -259,42 +413,32 @@ impl Listener for VsockListener {}
 mod sealed {
     use super::*;
 
+    pub type Decide = Arc<dyn Fn(Request<'_>) -> Decision + Send + Sync>;
+    pub type Tell = Arc<dyn Fn(Report) + Send + Sync>;
+
     pub trait Listen: Sized {
-        fn start(self, proxy: Proxy, report: Arc<dyn Fn(Report) + Send + Sync>)
-        -> io::Result<Gate>;
+        fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate>;
     }
 
     impl Listen for TcpListener {
-        fn start(
-            self,
-            proxy: Proxy,
-            report: Arc<dyn Fn(Report) + Send + Sync>,
-        ) -> io::Result<Gate> {
-            start_gate(proxy, report, |max, idle, each| {
+        fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
+            start_gate(proxy, policy, report, |max, idle, each| {
                 wire::tcp::serve(self, max, idle, each)
             })
         }
     }
 
     impl Listen for UnixListener {
-        fn start(
-            self,
-            proxy: Proxy,
-            report: Arc<dyn Fn(Report) + Send + Sync>,
-        ) -> io::Result<Gate> {
-            start_gate(proxy, report, |max, idle, each| {
+        fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
+            start_gate(proxy, policy, report, |max, idle, each| {
                 wire::unix::serve(self, max, idle, each)
             })
         }
     }
 
     impl Listen for VsockListener {
-        fn start(
-            self,
-            proxy: Proxy,
-            report: Arc<dyn Fn(Report) + Send + Sync>,
-        ) -> io::Result<Gate> {
-            start_gate(proxy, report, |max, idle, each| {
+        fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
+            start_gate(proxy, policy, report, |max, idle, each| {
                 wire::vsock::serve(self, max, idle, each)
             })
         }
@@ -309,8 +453,8 @@ mod sealed {
 /// active ones finish first.
 #[derive(Debug)]
 pub struct Gate {
-    /// The compiled list that a connection is judged by when it asks.
-    allow: Arc<RwLock<Arc<allow::AllowList>>>,
+    /// The compiled `allow`/`deny` rule set that connections are judged by.
+    rules: Arc<RwLock<Arc<allow::RuleSet>>>,
     /// Signals workers currently dialing destinations to abort further attempts.
     stopping: Arc<AtomicBool>,
     /// The serving of the socket, stopped on `Drop` or drained via `drain`.
@@ -318,12 +462,33 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Replaces the list. A connection that asks from now on is judged by
-    /// the new one. A connection that was let through goes on, whatever the
-    /// new list says of its destination.
-    pub fn allow(&self, allow: Vec<Destination>) {
-        let compiled = Arc::new(allow::AllowList::compile(&allow));
-        *self.allow.write().unwrap_or_else(PoisonError::into_inner) = compiled;
+    /// Replaces the `allow` list while keeping the existing `deny` list.
+    /// Existing open connections continue uninterrupted.
+    pub fn allow(&self, allow: Vec<Rule>) {
+        let mut guard = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let deny = guard.raw_deny().to_vec();
+        *guard = Arc::new(allow::RuleSet::compile(allow, deny));
+    }
+
+    /// Replaces the `deny` list while keeping the existing `allow` list.
+    /// Existing open connections continue uninterrupted.
+    pub fn deny(&self, deny: Vec<Rule>) {
+        let mut guard = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        let allow = guard.raw_allow().to_vec();
+        *guard = Arc::new(allow::RuleSet::compile(allow, deny));
+    }
+
+    /// Atomically replaces both the `allow` and `deny` lists.
+    /// Existing open connections continue uninterrupted.
+    pub fn rules(&self, allow: Vec<Rule>, deny: Vec<Rule>) {
+        let compiled = Arc::new(allow::RuleSet::compile(allow, deny));
+        *self.rules.write().unwrap_or_else(PoisonError::into_inner) = compiled;
+    }
+
+    /// Returns a snapshot of the currently active `(allow, deny)` rules.
+    pub fn current_rules(&self) -> (Vec<Rule>, Vec<Rule>) {
+        let guard = self.rules.read().unwrap_or_else(PoisonError::into_inner);
+        (guard.raw_allow().to_vec(), guard.raw_deny().to_vec())
     }
 
     /// Returns a live snapshot of connection and byte counters.
@@ -367,11 +532,24 @@ pub fn serve<L: Listener>(
     proxy: Proxy,
     report: impl Fn(Report) + Send + Sync + 'static,
 ) -> io::Result<Gate> {
-    listener.start(proxy, Arc::new(report))
+    listener.start(proxy, None, Arc::new(report))
+}
+
+/// Like [`serve`], but invokes `decide` for each parsed client request before
+/// falling back to the built-in `allow`/`deny` rules (when [`Decision::Defer`]
+/// is returned).
+pub fn serve_with<L: Listener>(
+    listener: L,
+    proxy: Proxy,
+    decide: impl Fn(Request<'_>) -> Decision + Send + Sync + 'static,
+    report: impl Fn(Report) + Send + Sync + 'static,
+) -> io::Result<Gate> {
+    listener.start(proxy, Some(Arc::new(decide)), Arc::new(report))
 }
 
 fn start_gate<C>(
     proxy: Proxy,
+    policy: Option<Arc<proxy::PolicyFn>>,
     report: Arc<dyn Fn(Report) + Send + Sync>,
     bind: impl FnOnce(
         usize,
@@ -385,6 +563,7 @@ where
 {
     let Proxy {
         allow,
+        deny,
         request_limit,
         connect_limit,
         max_connections,
@@ -395,8 +574,8 @@ where
         source,
         through,
     } = proxy;
-    let allow = Arc::new(RwLock::new(Arc::new(allow::AllowList::compile(&allow))));
-    let list = Arc::clone(&allow);
+    let rules = Arc::new(RwLock::new(Arc::new(allow::RuleSet::compile(allow, deny))));
+    let rule_ref = Arc::clone(&rules);
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_stopping = Arc::clone(&stopping);
     let settings = Arc::new(proxy::Settings {
@@ -409,12 +588,13 @@ where
         through,
     });
     let each: Box<dyn Fn(wire::Connection<C>) + Send + Sync> = Box::new(move |connection| {
-        // The compiled list as it is when the connection comes, shared by
-        // atomic refcount so it can be replaced while this connection opens.
-        let allow = Arc::clone(&list.read().unwrap_or_else(PoisonError::into_inner));
+        // Snapshot the compiled rule set via atomic refcount so live reloads
+        // never block or mutate in-flight handshakes.
+        let rules = Arc::clone(&rule_ref.read().unwrap_or_else(PoisonError::into_inner));
         carry(
-            &allow,
+            &rules,
             &settings,
+            policy.as_deref(),
             &worker_stopping,
             Arc::clone(&report),
             connection,
@@ -422,7 +602,7 @@ where
     });
     let serving = bind(max_connections, idle_limit, each)?;
     Ok(Gate {
-        allow,
+        rules,
         stopping,
         serving: Some(serving),
     })
@@ -430,8 +610,9 @@ where
 
 /// Serves one connection from its request to handoff on the `epoll` loop.
 fn carry<C>(
-    allow: &allow::AllowList,
+    rules: &allow::RuleSet,
     settings: &proxy::Settings,
+    policy: Option<&proxy::PolicyFn>,
     stopping: &AtomicBool,
     report: Arc<dyn Fn(Report) + Send + Sync>,
     mut connection: wire::Connection<C>,
@@ -441,40 +622,68 @@ fn carry<C>(
 {
     let number = connection.number();
     let proxy::Opened {
+        peer,
+        protocol,
         destination,
         outcome,
-    } = proxy::open(allow, settings, stopping, connection.client());
+    } = proxy::open(
+        number,
+        rules,
+        settings,
+        policy,
+        stopping,
+        connection.client(),
+    );
     match outcome {
-        Ok(proxy::Connected { stream, leftover }) => {
+        Ok(proxy::Connected {
+            stream,
+            leftover,
+            resolved,
+            overrides,
+        }) => {
+            let started = Instant::now();
             report(Report {
                 connection: number,
+                peer: peer.clone(),
+                protocol,
                 destination: destination.clone(),
-                event: Event::Allowed,
+                event: Event::Allowed { resolved },
             });
             if !leftover.is_empty() {
                 connection = connection.prepend(leftover);
             }
-            if let Some(limit) = settings.max_duration {
+            if let Some(idle) = overrides.idle_limit {
+                connection = connection.idle(idle);
+            }
+            if let Some(limit) = overrides.max_duration.or(settings.max_duration) {
                 connection = connection.max_duration(limit);
             }
-            if let Some(limit) = settings.max_bytes {
+            if let Some(limit) = overrides.max_bytes.or(settings.max_bytes) {
                 connection = connection.max_bytes(limit);
             }
-            if let Some(keepalive) = settings.keepalive {
+            if let Some(keepalive) = overrides.keepalive.or(settings.keepalive) {
                 connection = connection.keepalive(keepalive);
             }
             connection
                 .on_end(move |sent, received| {
                     report(Report {
                         connection: number,
+                        peer,
+                        protocol,
                         destination,
-                        event: Event::Ended { sent, received },
+                        event: Event::Ended {
+                            sent,
+                            received,
+                            duration: started.elapsed(),
+                        },
                     });
                 })
                 .join(stream);
         }
         Err(refusal) => report(Report {
             connection: number,
+            peer,
+            protocol,
             destination,
             event: Event::Refused(refusal),
         }),
