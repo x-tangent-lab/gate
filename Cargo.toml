@@ -1,5 +1,5 @@
 [package]
-name = "relay"
+name = "gate"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -8,13 +8,13 @@ description = "Connect each connection accepted on a socket to its destination, 
 [features]
 default = ["command"]
 # A proxy and its list can be read from data and written as data, and so
-# can the reports of a relay.
+# can the reports of a gate.
 serde = ["dep:humantime-serde", "dep:serde"]
-# The `relay` command, which serves what a TOML file describes.
+# The `gate` command, which serves what a TOML file describes.
 command = ["serde", "dep:clic"]
 
 [[bin]]
-name = "relay"
+name = "gate"
 required-features = ["command"]
 # The documentation of the crate is that of its library.
 doc = false

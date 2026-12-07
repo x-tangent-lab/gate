@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use relay::{Destination, Event, Proxy, Refusal, Relay, Report};
+use gate::{Destination, Event, Gate, Proxy, Refusal, Report};
 
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -22,7 +22,7 @@ struct Case {
     address: SocketAddr,
     /// Behind a lock, so that the clients of one test can share the case.
     reports: Mutex<Receiver<Report>>,
-    relay: Relay,
+    gate: Gate,
 }
 
 impl Case {
@@ -38,11 +38,11 @@ impl Case {
         let report = move |report| {
             let _ = sender.send(report);
         };
-        let relay = relay::serve(listener, proxy, report).unwrap();
+        let gate = gate::serve(listener, proxy, report).unwrap();
         Self {
             address,
             reports: Mutex::new(reports),
-            relay,
+            gate,
         }
     }
 
@@ -210,7 +210,7 @@ fn refuses_a_listed_name_that_leads_to_this_machine_when_its_address_is_not_list
 #[test]
 fn the_entry_for_everything_does_not_stand_for_this_machine() {
     let (destination, port) = idle_destination();
-    let case = Case::new(&[("*", relay::EVERY_PORT)]);
+    let case = Case::new(&[("*", gate::EVERY_PORT)]);
     for (host, refusal) in [
         ("127.0.0.1", Refusal::NotListed),
         ("localhost", Refusal::Local),
@@ -224,7 +224,7 @@ fn the_entry_for_everything_does_not_stand_for_this_machine() {
     }
     assert!(!was_reached(&destination));
 
-    let case = Case::new(&[("*", relay::EVERY_PORT), ("127.0.0.1", relay::EVERY_PORT)]);
+    let case = Case::new(&[("*", gate::EVERY_PORT), ("127.0.0.1", gate::EVERY_PORT)]);
     for host in ["127.0.0.1", "localhost"] {
         let (_client, status) = case.ask(host, port);
         assert_eq!(status, 200, "{host}");
@@ -232,7 +232,7 @@ fn the_entry_for_everything_does_not_stand_for_this_machine() {
     assert!(was_reached(&destination));
 }
 
-/// The list can be replaced while the relay serves. What is asked for
+/// The list can be replaced while the gate serves. What is asked for
 /// afterwards is judged by the new list: what it added is let through, and
 /// what it took away is refused. A connection that was let through before
 /// goes on, and carries what is sent after the change.
@@ -244,7 +244,7 @@ fn a_new_list_judges_what_is_asked_after_it_and_ends_nothing() {
     let mut before = case.open(first);
     assert_eq!(case.ask("127.0.0.1", second).1, 403);
 
-    case.relay.allow(vec![Destination {
+    case.gate.allow(vec![Destination {
         host: "127.0.0.1".into(),
         port: second,
     }]);
@@ -442,13 +442,13 @@ fn a_client_of_socks_is_served_on_the_same_socket_and_by_the_same_list() {
     assert_eq!(socks(&case, &[2], &[]).1, [5, 0xff]);
 }
 
-/// A relay that goes out through another proxy asks that proxy for each
+/// A gate that goes out through another proxy asks that proxy for each
 /// destination that its own list lets through, and passes a request for a
 /// page on to it as a proxy takes one. What its own list does not hold
 /// never reaches the other proxy, and what the other proxy refuses is not
 /// reachable.
 #[test]
-fn a_relay_goes_out_through_another_proxy() {
+fn a_gate_goes_out_through_another_proxy() {
     let (port, _) = destination(shout);
     // A server that says the first line of the request it gets.
     let (page_port, _) = destination(|mut connection| {
@@ -461,7 +461,7 @@ fn a_relay_goes_out_through_another_proxy() {
         connection.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
         connection.write_all(line).unwrap();
     });
-    // The other proxy is a relay too, with a list of its own.
+    // The other proxy is a gate too, with a list of its own.
     let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
     let inner = Proxy {
         through: Some(Destination {
@@ -598,8 +598,8 @@ fn dropping_it_makes_the_last_reports_before_it_returns() {
     let _client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed));
 
-    let Case { reports, relay, .. } = case;
-    drop(relay);
+    let Case { reports, gate, .. } = case;
+    drop(gate);
 
     let last = reports.into_inner().unwrap().try_recv();
     let last = last.map(|report| report.event);

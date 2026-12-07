@@ -68,7 +68,7 @@ pub const EVERY_PORT: u16 = 0;
 pub struct Proxy {
     /// The destinations it lets connections through to.
     ///
-    /// A name is looked up on the relay's side. An address on this machine or
+    /// A name is looked up on the gate's side. An address on this machine or
     /// on a private network is reached only when the list holds that address
     /// itself, whether the client asked for it by address or by a name that
     /// leads to it. A listed name can then not be pointed at a service that
@@ -97,13 +97,13 @@ pub struct Proxy {
     /// likes.
     #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
     pub idle_limit: Option<Duration>,
-    /// Another HTTP proxy to go out through, for a relay that reaches
+    /// Another HTTP proxy to go out through, for a gate that reaches
     /// nothing by itself. Each destination that is let through is asked of
     /// that proxy, which looks its name up and connects to it. `None`
     /// connects to the destinations themselves.
     ///
     /// The other proxy is reached wherever it is, on the list or not. The
-    /// relay then cannot see which address a name leads to, so a name on
+    /// gate then cannot see which address a name leads to, so a name on
     /// the list is let through whatever it leads to.
     #[cfg_attr(feature = "serde", serde(default))]
     pub through: Option<Destination>,
@@ -113,7 +113,7 @@ pub struct Proxy {
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Report {
-    /// The number of the connection. The relay numbers them from 1, in the
+    /// The number of the connection. The gate numbers them from 1, in the
     /// order it accepted them.
     pub connection: u64,
     /// The destination the connection asked for, or `None` when its request
@@ -196,20 +196,20 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// A relay that is serving a listening socket.
+/// A gate that is serving a listening socket.
 ///
 /// Dropping it stops it: the listening socket closes, every connection ends,
 /// and the last reports are made before the drop returns. A connection that
 /// is still being opened ends within the [`Proxy::connect_limit`].
 #[derive(Debug)]
-pub struct Relay {
+pub struct Gate {
     /// The list that a connection is judged by when it asks.
     allow: Arc<RwLock<Vec<Destination>>>,
     /// The serving of the socket, which stops when this is dropped.
     _serving: Serving,
 }
 
-impl Relay {
+impl Gate {
     /// Replaces the list. A connection that asks from now on is judged by
     /// the new one. A connection that was let through goes on, whatever the
     /// new list says of its destination.
@@ -222,12 +222,12 @@ impl Relay {
 /// what happens to each connection.
 ///
 /// The listening socket may be in any network. `report` is called from the
-/// relay's threads, and a connection waits while it runs.
+/// gate's threads, and a connection waits while it runs.
 pub fn serve(
     listener: TcpListener,
     proxy: Proxy,
     report: impl Fn(Report) + Send + Sync + 'static,
-) -> io::Result<Relay> {
+) -> io::Result<Gate> {
     let Proxy {
         allow,
         request_limit,
@@ -253,7 +253,7 @@ pub fn serve(
         carry(&proxy, &report, connection);
     };
     let serving = tcp::serve(listener, max_connections, idle_limit, each)?;
-    Ok(Relay {
+    Ok(Gate {
         allow,
         _serving: serving,
     })

@@ -1,4 +1,4 @@
-//! The `relay` command: serves the address that its description names as
+//! The `gate` command: serves the address that its description names as
 //! the proxy that it describes, prints what happens to each connection,
 //! and takes the list again each time a file of its chain changes.
 
@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use relay::Proxy;
+use gate::Proxy;
 use serde::Deserialize;
 
 /// What the command is given.
@@ -26,11 +26,11 @@ struct Serve {
 }
 
 fn main() -> ExitCode {
-    let failure = match clic::chain("relay", &["serve"], env::args_os().skip(1)) {
+    let failure = match clic::chain("gate", &["serve"], env::args_os().skip(1)) {
         Ok((_, chain)) => serve(&chain).to_string(),
         Err(usage) => usage,
     };
-    eprintln!("relay: {failure}");
+    eprintln!("gate: {failure}");
     ExitCode::FAILURE
 }
 
@@ -41,11 +41,11 @@ fn serve(chain: &[OsString]) -> Box<dyn Error> {
     // change is missed.
     let files = clic::files(chain);
     let mut seen = written(&files);
-    let relay = match start(chain) {
-        Ok(relay) => relay,
+    let gate = match start(chain) {
+        Ok(gate) => gate,
         Err(error) => return error,
     };
-    // The relay serves on its own threads. This one gives it the list of
+    // The gate serves on its own threads. This one gives it the list of
     // the chain again each time one of its files changes: the other keys
     // are those of the start.
     loop {
@@ -57,11 +57,11 @@ fn serve(chain: &[OsString]) -> Box<dyn Error> {
         seen = now;
         match clic::described::<Serve>(chain) {
             Ok(Serve { proxy, .. }) => {
-                relay.allow(proxy.allow);
+                gate.allow(proxy.allow);
                 say("list read again");
             }
             // The list stays as it was.
-            Err(error) => eprintln!("relay: {error}"),
+            Err(error) => eprintln!("gate: {error}"),
         }
     }
 }
@@ -77,11 +77,11 @@ fn written(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
 }
 
 /// Starts to serve what a chain describes, and says where it listens.
-fn start(chain: &[OsString]) -> Result<relay::Relay, Box<dyn Error>> {
+fn start(chain: &[OsString]) -> Result<gate::Gate, Box<dyn Error>> {
     let Serve { listen, proxy } = clic::described(chain)?;
     let listener = TcpListener::bind(listen).map_err(|error| format!("{listen}: {error}"))?;
     say(&format!("listening on {}", listener.local_addr()?));
-    Ok(relay::serve(listener, proxy, |report| {
+    Ok(gate::serve(listener, proxy, |report| {
         say(&report.to_string());
     })?)
 }

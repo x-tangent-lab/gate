@@ -1,10 +1,10 @@
-//! A proxy and the reports of a relay as data: what is written is read back
+//! A proxy and the reports of a gate as data: what is written is read back
 //! the same.
 
 use std::io;
 use std::time::Duration;
 
-use relay::{Destination, EVERY_PORT, Event, Proxy, Refusal, Report};
+use gate::{Destination, EVERY_PORT, Event, Proxy, Refusal, Report};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

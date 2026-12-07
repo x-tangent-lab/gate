@@ -1,4 +1,4 @@
-# relay
+# gate
 
 Connect each connection accepted on a socket to its destination, or refuse it, and copy the bytes both ways.
 
@@ -18,7 +18,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
 
-It is built on the `wire` crate, which serves the socket and copies the bytes. The relay adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
+It is built on the `wire` crate, which serves the socket and copies the bytes. The gate adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
 
 ## What it does not do
 
@@ -34,12 +34,12 @@ Sandboxes, agents, or anything of a project that uses it. A caller gives it a li
 
 ## The command
 
-The crate is a library, and a command that does the same from a description. `relay serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
+The crate is a library, and a command that does the same from a description. `gate serve` is followed by that description as a chain, which the `clic` crate reads: TOML files and operations on single keys, applied in order. It serves the address that the description names as the proxy that it describes, until it is killed.
 
 ```text
-relay serve relay.toml
-relay serve relay.toml proxy.idle_limit=5m
-relay serve listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
+gate serve gate.toml
+gate serve gate.toml proxy.idle_limit=5m
+gate serve listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
 ```
 
 **The description** holds what the library is given, under the same names:
@@ -51,7 +51,7 @@ relay serve listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
   - `connect_limit`: how long each address of a destination may take to accept the connection. Without this key it is `"10s"`.
   - `max_connections`: how many connections it serves at the same time. Without this key it is 64.
   - `idle_limit`: how long a connection that was let through may be quiet, both ways together, before it ends. Without this key, it may be quiet for as long as it likes.
-  - `through`: another HTTP proxy to go out through, as a host, a colon and a port, such as `"proxy.example.com:8080"`. Without this key, the relay connects to the destinations itself.
+  - `through`: another HTTP proxy to go out through, as a host, a colon and a port, such as `"proxy.example.com:8080"`. Without this key, the gate connects to the destinations itself.
 
 A key that is none of these is an error, and nothing is served.
 
@@ -71,14 +71,14 @@ A key that is none of these is an error, and nothing is served.
 - Ends every connection when it is killed.
 - Ends with 1 when it cannot serve what it is given.
 
-A program goes through the relay when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`, or `ALL_PROXY=socks5h://127.0.0.1:3128` for one that speaks SOCKS. With the `h`, the program leaves names to the relay, which is what a list of names needs.
+A program goes through the gate when its environment names it, as in `HTTPS_PROXY=http://127.0.0.1:3128`, or `ALL_PROXY=socks5h://127.0.0.1:3128` for one that speaks SOCKS. With the `h`, the program leaves names to the gate, which is what a list of names needs.
 
 **What a description cannot say**, and only the library does:
 
 - Serve a socket that exists already, such as one that listens in another network.
 - Give the reports to the code of a caller.
 
-**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `wire` alone.
+**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a gate. With neither, the crate is the library and depends on `wire` alone.
 
 ## Requirements
 
@@ -93,7 +93,7 @@ The destinations are servers on the loopback, so the examples need no internet. 
 ### Let the destinations of a list through, and refuse the rest
 
 ```toml
-# relay.toml
+# gate.toml
 listen = "127.0.0.1:3129"
 
 [proxy]
@@ -104,19 +104,19 @@ listen = "127.0.0.1:3129"
 allow = ["127.0.0.1:8733", "localhost:8733", "example.com:443", "*.example.net:443"]
 ```
 
-The relay serves three kinds of client on one port. With `-p`, `curl` asks for a connection, as a program does for an `https` address when `HTTPS_PROXY` names the proxy. Without it, `curl` asks for the page itself, as a program does for an `http` address when `HTTP_PROXY` names the proxy. With `--socks5-hostname`, it speaks SOCKS 5 and leaves names to the relay. Each gets the page.
+The gate serves three kinds of client on one port. With `-p`, `curl` asks for a connection, as a program does for an `https` address when `HTTPS_PROXY` names the proxy. Without it, `curl` asks for the page itself, as a program does for an `http` address when `HTTP_PROXY` names the proxy. With `--socks5-hostname`, it speaks SOCKS 5 and leaves names to the gate. Each gets the page.
 
 Then four requests that the list does not hold: a page and a connection of SOCKS for another name, a connection to another name, and one to a listed name on another port. The name `localhost` is let through, since its address is listed too.
 
-Operations start two more relays from the same file. One has `localhost` alone on its list: it refuses it, since that name leads to this machine and its address is not listed. The other goes out through the first, as a relay does on a host that reaches nothing by itself.
+Operations start two more gates from the same file. One has `localhost` alone on its list: it refuses it, since that name leads to this machine and its address is not listed. The other goes out through the first, as a gate does on a host that reaches nothing by itself.
 
-Last, the lines that the first relay printed, sorted by the number of their connection. Each connection that was let through also says, when it ends, how many bytes it carried each way, which depends on the versions of `curl` and of `python3`: one such line is cut short here, and the others are left out.
+Last, the lines that the first gate printed, sorted by the number of their connection. Each connection that was let through also says, when it ends, how many bytes it carried each way, which depends on the versions of `curl` and of `python3`: one such line is cut short here, and the others are left out.
 
 ```console
 $ echo "a page of the server" > page.txt
 $ python3 -m http.server --bind 127.0.0.1 8733 > /dev/null 2>&1 & server=$!
 $ until curl -sf -o /dev/null http://127.0.0.1:8733/; do sleep 0.1; done
-$ relay serve relay.toml > reports.txt & relay=$!
+$ gate serve gate.toml > reports.txt & gate=$!
 $ until grep -q listening reports.txt; do sleep 0.1; done
 $ curl -sf -p -x 127.0.0.1:3129 http://127.0.0.1:8733/page.txt
 a page of the server
@@ -134,11 +134,11 @@ $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://exampl
 403
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3129 http://localhost:8733/
 200
-$ relay serve relay.toml listen=127.0.0.1:3130 'proxy.allow=["localhost:8733"]' > alone.txt & alone=$!
+$ gate serve gate.toml listen=127.0.0.1:3130 'proxy.allow=["localhost:8733"]' > alone.txt & alone=$!
 $ until grep -q listening alone.txt; do sleep 0.1; done
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3130 http://localhost:8733/
 403
-$ relay serve relay.toml listen=127.0.0.1:3131 proxy.through=127.0.0.1:3129 > inside.txt & inside=$!
+$ gate serve gate.toml listen=127.0.0.1:3131 proxy.through=127.0.0.1:3129 > inside.txt & inside=$!
 $ until grep -q listening inside.txt; do sleep 0.1; done
 $ curl -sf -p -x 127.0.0.1:3131 http://127.0.0.1:8733/page.txt
 a page of the server
@@ -156,7 +156,7 @@ listening on 127.0.0.1:3129
 9 allowed 127.0.0.1:8733
 $ grep "^1 ended" reports.txt | cut -d " " -f 1-4
 1 ended 127.0.0.1:8733 sent
-$ kill $server $relay $alone $inside
+$ kill $server $gate $alone $inside
 ```
 
 <details>
@@ -170,16 +170,16 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use relay::{Destination, Event, Proxy, Refusal, Relay, Report};
+use gate::{Destination, Event, Gate, Proxy, Refusal, Report};
 
 /// Serves a proxy with this list on a free port of the loopback, which goes
-/// out through another proxy if one is given. The relay calls `report` from
+/// out through another proxy if one is given. The gate calls `report` from
 /// its own threads, so its reports are sent to this one.
 fn serve(
     allow: Vec<Destination>,
     through: Option<SocketAddr>,
     reports: mpsc::Sender<Report>,
-) -> Result<(SocketAddr, Relay), Box<dyn Error>> {
+) -> Result<(SocketAddr, Gate), Box<dyn Error>> {
     let proxy = Proxy {
         allow,
         request_limit: Duration::from_secs(10),
@@ -193,10 +193,10 @@ fn serve(
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
-    let relay = relay::serve(listener, proxy, move |report| {
+    let gate = gate::serve(listener, proxy, move |report| {
         let _ = reports.send(report);
     })?;
-    Ok((address, relay))
+    Ok((address, gate))
 }
 
 /// Sends these bytes to a proxy, and returns all that comes back.
@@ -232,7 +232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         listed("*.example.net", 443),
     ];
     let (reports, told) = mpsc::channel();
-    let (proxy, first_relay) = serve(allow, None, reports.clone())?;
+    let (proxy, first_gate) = serve(allow, None, reports.clone())?;
     let connect = |proxy, to: &str| ask(proxy, format!("CONNECT {to} HTTP/1.1\r\n\r\nping\r\n").as_bytes());
     let through = "HTTP/1.1 200 Connection established\r\n\r\ngot: ping\r\n";
 
@@ -246,7 +246,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(ask(proxy, page.as_bytes())?, "got: GET /page.txt HTTP/1.1\r\n");
 
     // A client of SOCKS 5 offers to say nothing of who it is, which the
-    // relay takes. Then it asks to connect to an IPv4 address.
+    // gate takes. Then it asks to connect to an IPv4 address.
     let mut client = TcpStream::connect(proxy)?;
     client.write_all(&[5, 1, 0])?;
     let mut way = [0; 2];
@@ -276,18 +276,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `localhost` leads to this machine, and is let through since its
     // address is listed too. With the name alone on a list, it is refused.
     assert_eq!(connect(proxy, &format!("localhost:{port}"))?, through);
-    let (lone, lone_relay) = serve(vec![listed("localhost", port)], None, mpsc::channel().0)?;
+    let (lone, lone_gate) = serve(vec![listed("localhost", port)], None, mpsc::channel().0)?;
     assert!(refused(lone, &format!("localhost:{port}"))?);
 
-    // A relay that goes out through the first one.
+    // A gate that goes out through the first one.
     let allow = vec![listed("127.0.0.1", port)];
-    let (inside, inside_relay) = serve(allow, Some(proxy), mpsc::channel().0)?;
+    let (inside, inside_gate) = serve(allow, Some(proxy), mpsc::channel().0)?;
     assert_eq!(connect(inside, &format!("127.0.0.1:{port}"))?, through);
 
-    // A relay that stops makes its last reports first. What the first one
+    // A gate that stops makes its last reports first. What the first one
     // told, then: each connection that was let through and its end, and
     // the two refusals.
-    drop((first_relay, lone_relay, inside_relay));
+    drop((first_gate, lone_gate, inside_gate));
     drop(reports);
     let told: Vec<Report> = told.iter().collect();
     assert_eq!(told.len(), 12);
@@ -302,7 +302,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let events: Vec<&Event> = of.map(|report| &report.event).collect();
         assert!(matches!(events[..], [Event::Allowed, Event::Ended { .. }]));
     }
-    // The relay inside asked the first one for the server.
+    // The gate inside asked the first one for the server.
     let asked = told.iter().find(|report| report.connection == 7);
     assert_eq!(asked.and_then(|report| report.destination.clone()), Some(listed("127.0.0.1", port)));
     // The end of the first connection says the bytes it carried each way:
@@ -331,12 +331,12 @@ listen = "127.0.0.1:3135"
 allow = ["*:*", "127.0.0.1:*"]
 ```
 
-A program is run once behind a relay that lets everything through, and what the relay prints is the list that the program needs. Here the program asks for a web server of this machine. Then the file is given that list alone: the relay takes it within a second or so, while it serves and without ending a connection, and from then on refuses the rest.
+A program is run once behind a gate that lets everything through, and what the gate prints is the list that the program needs. Here the program asks for a web server of this machine. Then the file is given that list alone: the gate takes it within a second or so, while it serves and without ending a connection, and from then on refuses the rest.
 
 ```console
 $ python3 -m http.server --bind 127.0.0.1 8741 > /dev/null 2>&1 & server=$!
 $ until curl -sf -o /dev/null http://127.0.0.1:8741/; do sleep 0.1; done
-$ relay serve learn.toml > asked.txt & relay=$!
+$ gate serve learn.toml > asked.txt & gate=$!
 $ until grep -q listening asked.txt; do sleep 0.1; done
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8741/
 200
@@ -348,7 +348,7 @@ $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.
 200
 $ curl -s -o /dev/null -w '%{http_connect}\n' -p -x 127.0.0.1:3135 http://127.0.0.1:8742/
 403
-$ kill $server $relay
+$ kill $server $gate
 ```
 
 <details>
@@ -361,7 +361,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use relay::{Destination, EVERY_PORT, Event, Proxy};
+use gate::{Destination, EVERY_PORT, Event, Proxy};
 
 /// Asks the proxy for a port of this machine, and returns the status of
 /// its answer.
@@ -395,7 +395,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let (reports, asked) = mpsc::channel();
-    let relay = relay::serve(listener, proxy, move |report| {
+    let gate = gate::serve(listener, proxy, move |report| {
         let _ = reports.send(report);
     })?;
     assert_eq!(ask(address, port)?, "200");
@@ -406,8 +406,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let needed = report.destination.unwrap();
     assert_eq!(needed.to_string(), format!("127.0.0.1:{port}"));
 
-    // The same relay, with that list alone: the rest is refused.
-    relay.allow(vec![needed]);
+    // The same gate, with that list alone: the rest is refused.
+    gate.allow(vec![needed]);
     assert_eq!(ask(address, port)?, "200");
     assert_eq!(ask(address, port + 1)?, "403");
     Ok(())

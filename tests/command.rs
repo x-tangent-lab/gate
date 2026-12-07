@@ -1,4 +1,4 @@
-//! The `relay` command, run as a user runs it: what it prints for each
+//! The `gate` command, run as a user runs it: what it prints for each
 //! connection, and what it refuses to serve.
 
 use std::fs;
@@ -19,7 +19,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 fn start(name: &str, text: &str, operations: &[&str]) -> Trial {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}.toml"));
     fs::write(&file, text).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_relay"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gate"));
     trial::start(command.arg("serve").arg(&file).args(operations)).unwrap()
 }
 
@@ -49,9 +49,9 @@ fn it_says_where_it_listens_and_what_happens_to_each_connection() {
     });
     let file = "[proxy]\nallow = [\"example.org:443\"]\n";
     let list = format!("proxy.allow=[\"{destination}\"]");
-    let relay = start("reports", file, &["listen=127.0.0.1:0", &list]);
+    let gate = start("reports", file, &["listen=127.0.0.1:0", &list]);
 
-    let line = || relay.line().expect("a line");
+    let line = || gate.line().expect("a line");
     let listening = line();
     let proxy = listening.strip_prefix("listening on ").expect("where");
     let proxy: SocketAddr = proxy.parse().unwrap();
@@ -116,9 +116,9 @@ fn a_description_that_is_wrong_serves_nothing_and_says_what_is_wrong() {
         } else {
             &[operation]
         };
-        let relay = start(name, &text, operations);
-        assert_eq!(relay.line(), None, "{name}");
-        let (status, complaint) = relay.ended().expect("the command ends");
+        let gate = start(name, &text, operations);
+        assert_eq!(gate.line(), None, "{name}");
+        let (status, complaint) = gate.ended().expect("the command ends");
         assert_eq!(status, Some(1), "{name}");
         assert!(complaint.contains(said), "{name}: {complaint}");
     }
@@ -137,10 +137,10 @@ fn it_takes_the_list_of_its_file_again_when_the_file_changes() {
         }
     });
     let text = |list: &str| format!("listen = \"127.0.0.1:0\"\n[proxy]\nallow = [{list}]\n");
-    let relay = start("changes", &text(""), &[]);
+    let gate = start("changes", &text(""), &[]);
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-changes.toml");
 
-    let line = || relay.line().expect("a line");
+    let line = || gate.line().expect("a line");
     let listening = line();
     let proxy: SocketAddr = listening
         .strip_prefix("listening on ")
