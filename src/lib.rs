@@ -16,8 +16,8 @@ use std::net::TcpListener;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use port_forward::Serving;
-use port_forward::tcp::{self, Connection};
+use wire::Serving;
+use wire::tcp::{self, Connection};
 
 pub use text::NotADestination;
 
