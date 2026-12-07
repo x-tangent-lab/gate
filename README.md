@@ -182,14 +182,11 @@ fn serve(
 ) -> Result<(SocketAddr, Gate), Box<dyn Error>> {
     let proxy = Proxy {
         allow,
-        request_limit: Duration::from_secs(10),
-        connect_limit: Duration::from_secs(10),
-        max_connections: 64,
-        idle_limit: None,
         through: through.map(|other| Destination {
             host: other.ip().to_string(),
             port: other.port(),
         }),
+        ..Proxy::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -386,11 +383,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let proxy = Proxy {
         allow: vec![entry("*"), entry("127.0.0.1")],
-        request_limit: Duration::from_secs(10),
-        connect_limit: Duration::from_secs(10),
-        max_connections: 64,
-        idle_limit: None,
-        through: None,
+        ..Proxy::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;

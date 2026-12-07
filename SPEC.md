@@ -8,7 +8,7 @@ This describes the crate as it is on `main` on 7 December 2026.
 
 What it does:
 
-- Serves a listening TCP socket that it is given as a proxy, in whatever network that socket lives.
+- Serves a listening stream socket that it is given as a proxy (TCP, Unix domain socket, or Linux `AF_VSOCK`), in whatever network that socket lives.
 - Serves three kinds of client on that one socket: one that asks to connect with `CONNECT host:port`, one that asks for a page over plain HTTP by the address of the page, and one that speaks SOCKS 5.
 - Lets a connection through when its host and port are on the caller's list, and refuses everything else.
 - Looks names up on its own side, so the client needs no name service.
@@ -38,15 +38,15 @@ What it must not know:
 
 ### The socket and its connections
 
-- The caller gives the gate a TCP socket that listens already. The gate opens none itself.
-- The gate serves the socket on threads of its own, and each connection on a thread of that connection.
+- The caller gives the gate a listening stream socket (`TcpListener`, `UnixListener`, or `vsock::VsockListener`). The gate opens none itself.
+- Built on `wire` `v0.2.0`, the gate serves the socket on an `epoll` + `splice(2)` loop with cached decision workers for request parsing and dialing.
 - It numbers the connections from 1, in the order it accepted them.
 - It serves no more connections at the same time than `max_connections`. A client that comes while that many are open waits until one of them has ended.
 - A connection counts from the moment it is accepted until it ends: while its request is read, while its destination is opened, and while its bytes are copied.
 
 ### What a client sends first
 
-- The first byte of a connection tells what the client speaks: a byte of 5 is SOCKS 5, and anything else is HTTP. The gate looks at that byte without taking it.
+- The first byte of a connection tells what the client speaks: a byte of 5 is SOCKS 5, and anything else is HTTP. The gate reads into a buffer and hands any trailing bytes read past the request to `wire`'s `prepend` so nothing is lost on any transport (TCP, Unix, or vsock).
 - A client has `request_limit` to send its whole request, counted from the moment the gate takes the connection. A client that sends one byte at a time, each in time, is still refused when the whole has not come in time.
 - A client that sends nothing in time is answered as a client of HTTP.
 - The gate takes nothing from the connection after the request. What the client sends right after its request, even in the same piece, goes to the destination.
@@ -188,13 +188,15 @@ What it must not know:
 
 ### Copying the bytes
 
-- Once a connection is let through, the gate copies what each side sends to the other, as it is.
-- Bytes go on as they come, without waiting for a full packet.
+- Once a connection is let through, `wire` copies bytes both ways on its `epoll` loop using Linux `splice(2)` as they come.
 - A side that has finished sending ends that way only: the other side is told, and may still send.
 - The connection ends when both sides have finished sending, or when one of them breaks.
-- With `idle_limit`, it also ends once neither side has sent anything for that long, both ways together. A side that takes nothing for that long ends it too.
-- Without `idle_limit`, a connection may be quiet for as long as it likes.
-- `idle_limit` holds from the moment the connection is let through. Before that, `request_limit` and `connect_limit` do.
+- With `idle_limit`, it also ends once neither side has sent anything for that long, both ways together. Without `idle_limit`, a connection may be quiet for as long as it likes.
+- With `max_duration`, it ends once that lifetime has elapsed even while traffic continues to flow.
+- With `max_bytes`, cumulative bytes across both directions are capped at that limit.
+- With `keepalive`, TCP keepalive probing (`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`) is enabled on joined TCP ends.
+- With `source`, outbound TCP connections are bound to that local IP address.
+- `idle_limit`, `max_duration`, `max_bytes`, and `keepalive` hold from the moment the connection is let through. Before that, `request_limit` and `connect_limit` do.
 
 ### Reports
 
@@ -223,10 +225,11 @@ What it must not know:
 
 ### Stopping
 
-- The gate stops when the caller drops it: the listening socket closes and every connection ends.
-- The last reports are made before the drop returns.
-- A client that has not sent its request yet is closed at once: the drop does not wait for `request_limit`.
-- A connection that is still being opened ends within `connect_limit`.
+- The gate stops immediately when the caller drops it: the listening socket closes, every connection ends, and workers dialing multiple addresses abort before trying remaining addresses.
+- With `drain(timeout)`, the gate stops accepting new connections immediately, lets active connections finish up to `timeout` (or indefinitely when `None`), force-closes stragglers once `timeout` elapses, flushes all final reports, and returns the final `Stats`.
+- The last reports are made before `drop` or `drain` returns.
+- A client that has not sent its request yet is closed at once: stopping does not wait for `request_limit`.
+- A connection currently blocked inside a single `connect_timeout` ends within `connect_limit`.
 
 ### A proxy and its reports as data
 
@@ -240,8 +243,10 @@ What it must not know:
 
 ## The library
 
-- Serve a listening TCP socket as a proxy, with `serve`. It takes the socket, a `Proxy` and a function of the caller. It gives a `Gate`, or the error when it cannot start to serve.
-- Describe the proxy with a `Proxy`: its list `allow`, and `request_limit`, `connect_limit`, `max_connections`, `idle_limit` and `through`. In code each one is given. The values that stand for a missing one exist only when a proxy is read from data.
+- Serve any supported listening socket (`TcpListener`, `UnixListener`, or `vsock::VsockListener`) as a proxy, with `serve`. It takes the socket, a `Proxy` and a function of the caller. It gives a `Gate`, or the error when it cannot start to serve.
+- Describe the proxy with a `Proxy` (which implements `Default`): `allow`, `request_limit`, `connect_limit`, `max_connections`, `idle_limit`, `max_duration`, `max_bytes`, `keepalive`, `source`, and `through`.
+- Inspect live counters (`active`, `accepted`, `joined`, `sent`, `received`) with `stats` of the `Gate`.
+- Gracefully drain and stop a `Gate` with `drain(timeout)`, or stop immediately by dropping it.
 - Name a host and a port with a `Destination`, which has a `host` and a `port`: an entry of the list, the proxy to go out through, or what a report says was asked for.
 - Read a `Destination` from text, and write it as text. A text that is not one gives a `NotADestination`, which says what is wrong.
 - Write an entry for every port with `EVERY_PORT`.
@@ -382,6 +387,7 @@ The tests need no internet: the proxies and the destinations are on the loopback
 
 ## Decisions
 
+- **Upgrade to `wire` `v0.2.0`.** On 7 December 2026 the owner approved upgrading the transport engine to `wire` `v0.2.0` (`epoll` + `splice(2)` data plane, buffered request reading with `prepend`, unified `Listener` over TCP/Unix/vsock, `Gate::stats`, `Gate::drain`, `Proxy::default`, and transport controls `max_duration`, `max_bytes`, `keepalive`, and `source`).
 - **Harden proxy engine and pre-compile the allowlist.** On 7 December 2026 the owner approved fixing strict HTTP request size and header/smuggling validation, rejecting non-canonical numeric IPv4 notations, fixing upstream `CONNECT` status parsing, closing immediately on SOCKS 5 auth rejection per RFC 1928 §3, retrying `EINTR` during protocol detection, pre-compiling the allowlist behind `RwLock<Arc<_>>`, and deduplicating README examples out of `SPEC.md`.
 - **The library is frozen.** Nothing in it changes without the owner's yes: not to fix a bug, not to add a feature. Whoever finds something wrong or missing says what it is and what the change would be, and waits. This is the owner's rule of 26 November 2026: "those libraries should be stable from now on. do not make a change to those libraries without my approval (bug fixing, adding feature, etc)".
 - **The crate is called `gate`.** It was `relay` until 7 December 2026. The owner asked "how should we rename relay ?", was proposed `gate`, and answered: "ok, let's use gate". The crate, its library, its command and the type of what serves took the name. Nothing else changed: the proxy, the keys of a description and the lines of a report are as they were.
