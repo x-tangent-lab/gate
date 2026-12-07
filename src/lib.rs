@@ -53,15 +53,14 @@ pub struct Destination {
 /// connection is ever asked for with it.
 pub const EVERY_PORT: u16 = 0;
 
-/// An HTTP proxy that lets connections through to the destinations on its
-/// list, and refuses the rest.
+/// An HTTP and SOCKS 5 proxy that lets connections through to the destinations
+/// on its list, and refuses the rest.
 ///
-/// A client asks to connect to a destination with `CONNECT host:port`,
-/// which is what a program sends when `HTTPS_PROXY` names the proxy. Once
-/// let through, its bytes are copied to the destination and back as they
-/// are. Or it asks for a page over plain HTTP by the address of the page,
-/// which is what a program sends when `HTTP_PROXY` names the proxy: that
-/// request goes on to the server of the page, which answers it.
+/// A client asks to connect to a destination with `CONNECT host:port` (as when
+/// `HTTPS_PROXY` names the proxy), asks for a page over plain HTTP by the
+/// address of the page (as when `HTTP_PROXY` names the proxy), or speaks
+/// SOCKS 5 on the same socket. Once let through, bytes are copied both ways as
+/// they are.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -145,8 +144,8 @@ pub enum Event {
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Refusal {
-    /// Its request could not be read: it was not HTTP, it was too long, or
-    /// it did not come in time.
+    /// Its request could not be read: it was malformed HTTP or SOCKS 5, it was
+    /// too long, or it did not come in time.
     Unreadable,
     /// It named no destination: it asked neither to connect to one, nor
     /// for a page over plain HTTP by the address of the page.
@@ -203,8 +202,8 @@ impl fmt::Display for Refusal {
 /// is still being opened ends within the [`Proxy::connect_limit`].
 #[derive(Debug)]
 pub struct Gate {
-    /// The list that a connection is judged by when it asks.
-    allow: Arc<RwLock<Vec<Destination>>>,
+    /// The compiled list that a connection is judged by when it asks.
+    allow: Arc<RwLock<Arc<allow::AllowList>>>,
     /// The serving of the socket, which stops when this is dropped.
     _serving: Serving,
 }
@@ -214,7 +213,8 @@ impl Gate {
     /// the new one. A connection that was let through goes on, whatever the
     /// new list says of its destination.
     pub fn allow(&self, allow: Vec<Destination>) {
-        *self.allow.write().unwrap_or_else(PoisonError::into_inner) = allow;
+        let compiled = Arc::new(allow::AllowList::compile(&allow));
+        *self.allow.write().unwrap_or_else(PoisonError::into_inner) = compiled;
     }
 }
 
@@ -236,21 +236,18 @@ pub fn serve(
         idle_limit,
         through,
     } = proxy;
-    let allow = Arc::new(RwLock::new(allow));
+    let allow = Arc::new(RwLock::new(Arc::new(allow::AllowList::compile(&allow))));
     let list = Arc::clone(&allow);
+    let settings = proxy::Settings {
+        request_limit,
+        connect_limit,
+        through,
+    };
     let each = move |connection: Connection<'_>| {
-        // The list as it is when the connection comes. It is copied, so
-        // that it can be replaced while this connection is being opened.
-        let allow = list.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let proxy = Proxy {
-            allow,
-            request_limit,
-            connect_limit,
-            max_connections,
-            idle_limit,
-            through: through.clone(),
-        };
-        carry(&proxy, &report, connection);
+        // The compiled list as it is when the connection comes, shared by
+        // atomic refcount so it can be replaced while this connection opens.
+        let allow = Arc::clone(&list.read().unwrap_or_else(PoisonError::into_inner));
+        carry(&allow, &settings, &report, connection);
     };
     let serving = tcp::serve(listener, max_connections, idle_limit, each)?;
     Ok(Gate {
@@ -260,9 +257,14 @@ pub fn serve(
 }
 
 /// Serves one connection from its request to its end.
-fn carry(proxy: &Proxy, report: &dyn Fn(Report), connection: Connection<'_>) {
+fn carry(
+    allow: &allow::AllowList,
+    settings: &proxy::Settings,
+    report: &dyn Fn(Report),
+    connection: Connection<'_>,
+) {
     let number = connection.number();
-    let (destination, opened) = proxy::open(proxy, connection.client());
+    let (destination, opened) = proxy::open(allow, settings, connection.client());
     let tell = |event| {
         report(Report {
             connection: number,

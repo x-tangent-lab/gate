@@ -8,54 +8,115 @@ use crate::{Destination, EVERY_PORT};
 /// The host of an entry that stands for every host.
 const EVERY_HOST: &str = "*";
 
-/// Whether the list holds this host with this port. The host is a name in
-/// lower case, or an address.
-pub(crate) fn lists(allow: &[Destination], host: &str, port: u16) -> bool {
-    match host.parse::<IpAddr>() {
-        // No pattern for names stands for an address. The entry for every
-        // host does, but for an address that is local: those are listed
-        // themselves.
-        Ok(address) => {
-            let every = |entry: &Destination| entry.host == EVERY_HOST && takes(entry, port);
-            lists_address(allow, address, port) || (!is_local(address) && allow.iter().any(every))
+/// A compiled entry of a proxy's list.
+#[derive(Debug, Clone)]
+enum Entry {
+    /// `*` alone: every name, and every non-local address.
+    EveryHost { port: u16 },
+    /// A canonical IP address.
+    Address { ip: IpAddr, port: u16 },
+    /// An exact lower-case host name without trailing dot.
+    ExactName { name: String, port: u16 },
+    /// Every name strictly under a lower-case domain, stored with its leading dot
+    /// (e.g. `".example.com"`).
+    Subdomain { suffix: String, port: u16 },
+}
+
+impl Entry {
+    fn compile(destination: &Destination) -> Option<Entry> {
+        let port = destination.port;
+        let host = destination.host.as_str();
+        if host == EVERY_HOST {
+            return Some(Entry::EveryHost { port });
         }
-        Err(_) => allow
-            .iter()
-            .any(|entry| takes(entry, port) && covers(&entry.host, host)),
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(Entry::Address {
+                ip: ip.to_canonical(),
+                port,
+            });
+        }
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if let Some(under) = host.strip_prefix('*') {
+            if under.starts_with('.') && under.len() > 1 && !under.contains('*') {
+                return Some(Entry::Subdomain {
+                    suffix: under.to_ascii_lowercase(),
+                    port,
+                });
+            }
+            // A `*` anywhere else in a host stands for nothing.
+            return None;
+        }
+        if host.contains('*') || host.is_empty() {
+            return None;
+        }
+        Some(Entry::ExactName {
+            name: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    fn takes(&self, port: u16) -> bool {
+        let entry_port = match self {
+            Entry::EveryHost { port }
+            | Entry::Address { port, .. }
+            | Entry::ExactName { port, .. }
+            | Entry::Subdomain { port, .. } => *port,
+        };
+        entry_port == EVERY_PORT || entry_port == port
     }
 }
 
-/// Whether the list holds this address itself, with this port.
-pub(crate) fn lists_address(allow: &[Destination], address: IpAddr, port: u16) -> bool {
-    let address = address.to_canonical();
-    allow.iter().any(|entry| {
-        let listed = entry.host.parse::<IpAddr>();
-        takes(entry, port) && listed.is_ok_and(|listed| listed.to_canonical() == address)
-    })
+/// A pre-compiled list of allowed destinations, shared across connections.
+#[derive(Debug, Clone)]
+pub(crate) struct AllowList {
+    entries: Vec<Entry>,
 }
 
-/// Whether an entry of the list stands for this port: for its own, or for
-/// every port when it is written with none.
-fn takes(entry: &Destination, port: u16) -> bool {
-    entry.port == EVERY_PORT || entry.port == port
-}
-
-/// Whether an entry of the list stands for this name.
-fn covers(entry: &str, name: &str) -> bool {
-    if entry == EVERY_HOST {
-        return true;
+impl AllowList {
+    /// Compiles `allow` once so connections match without cloning or re-parsing.
+    pub(crate) fn compile(allow: &[Destination]) -> AllowList {
+        let entries = allow.iter().filter_map(Entry::compile).collect();
+        AllowList { entries }
     }
-    let entry = entry.strip_suffix('.').unwrap_or(entry);
-    match entry.strip_prefix('*') {
-        // Every name under the entry's, which leaves at least one character
-        // before the dot.
-        Some(under) if under.starts_with('.') => name
-            .len()
-            .checked_sub(under.len())
-            .filter(|before| *before > 0)
-            .and_then(|before| name.as_bytes().get(before..))
-            .is_some_and(|end| end.eq_ignore_ascii_case(under.as_bytes())),
-        _ => entry.eq_ignore_ascii_case(name),
+
+    /// Whether the list holds this host with this port. The host is a name in
+    /// lower case, or an address.
+    pub(crate) fn lists(&self, host: &str, port: u16) -> bool {
+        match host.parse::<IpAddr>() {
+            // No pattern for names stands for an address. The entry for every
+            // host does, but for an address that is local: those are listed
+            // themselves.
+            Ok(address) => {
+                let every =
+                    |entry: &Entry| matches!(entry, Entry::EveryHost { .. }) && entry.takes(port);
+                self.lists_address(address, port)
+                    || (!is_local(address) && self.entries.iter().any(every))
+            }
+            Err(_) => self.entries.iter().any(|entry| {
+                if !entry.takes(port) {
+                    return false;
+                }
+                match entry {
+                    Entry::EveryHost { .. } => true,
+                    Entry::ExactName { name, .. } => name.eq_ignore_ascii_case(host),
+                    Entry::Subdomain { suffix, .. } => host
+                        .len()
+                        .checked_sub(suffix.len())
+                        .filter(|before| *before > 0)
+                        .and_then(|before| host.as_bytes().get(before..))
+                        .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes())),
+                    Entry::Address { .. } => false,
+                }
+            }),
+        }
+    }
+
+    /// Whether the list holds this address itself, with this port.
+    pub(crate) fn lists_address(&self, address: IpAddr, port: u16) -> bool {
+        let address = address.to_canonical();
+        self.entries.iter().any(|entry| {
+            matches!(entry, Entry::Address { ip, .. } if *ip == address) && entry.takes(port)
+        })
     }
 }
 
@@ -89,12 +150,21 @@ pub(crate) fn is_local(address: IpAddr) -> bool {
 mod tests {
     use super::*;
 
-    fn list(entries: &[(&str, u16)]) -> Vec<Destination> {
+    fn list(entries: &[(&str, u16)]) -> AllowList {
         let entry = |(host, port): &(&str, u16)| Destination {
             host: (*host).into(),
             port: *port,
         };
-        entries.iter().map(entry).collect()
+        let compiled: Vec<Destination> = entries.iter().map(entry).collect();
+        AllowList::compile(&compiled)
+    }
+
+    fn lists(allow: &AllowList, host: &str, port: u16) -> bool {
+        allow.lists(host, port)
+    }
+
+    fn lists_address(allow: &AllowList, address: IpAddr, port: u16) -> bool {
+        allow.lists_address(address, port)
     }
 
     #[test]
