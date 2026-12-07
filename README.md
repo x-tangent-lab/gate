@@ -18,7 +18,7 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Take a new list while it serves. What is asked for afterwards is judged by it, and a connection that was let through before goes on.
 - Stop when the caller drops it: the listening socket closes and every connection ends.
 
-It is built on the `port-forward` crate, which serves the socket and copies the bytes. The relay adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
+It is built on the `wire` crate, which serves the socket and copies the bytes. The relay adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
 
 ## What it does not do
 
@@ -78,7 +78,7 @@ A program goes through the relay when its environment names it, as in `HTTPS_PRO
 - Serve a socket that exists already, such as one that listens in another network.
 - Give the reports to the code of a caller.
 
-**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `port-forward` alone.
+**In a build**, the command and what reads its chain come with the feature `command`, which is on by default. The feature `serde` alone makes a `Proxy` readable from any format that `serde` knows, and writable to it in the form it is read from, as are the reports of a relay. With neither, the crate is the library and depends on `wire` alone.
 
 ## Requirements
 
