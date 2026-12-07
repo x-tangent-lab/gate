@@ -2,19 +2,20 @@
 //! destination, which asks to connect to it or for a page of it, and
 //! answering it.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
 use std::time::Instant;
 
+use crate::proxy::{Buffered, ClientStream};
 use crate::text::{Host, host_and_port, name};
 use crate::{Destination, Refusal};
 
 /// A request is given up once more than this many bytes have come without
 /// its end.
-const LONGEST: usize = 8192;
+pub(crate) const LONGEST: usize = 8192;
 
 /// What ends a request: the empty line after its last header.
-const END: &[u8] = b"\r\n\r\n";
+pub(crate) const END: &[u8] = b"\r\n\r\n";
 
 /// What a client asks for with the request that it opens its connection
 /// with.
@@ -39,15 +40,20 @@ pub(crate) struct Page {
 /// Reads the request that a client opens its connection with, and returns
 /// what it asks for.
 ///
-/// Nothing after the request is taken from the connection, so whatever the
-/// client sends next goes to the destination.
-pub(crate) fn read(client: &TcpStream, deadline: Instant) -> Result<Asked, Refusal> {
-    let request = read_request(client, deadline).ok_or(Refusal::Unreadable)?;
+/// Any bytes already read past the request stay inside `client` so they can
+/// be prepended when joining the connection.
+pub(crate) fn read<S: ClientStream>(
+    client: &mut Buffered<S>,
+    deadline: Instant,
+) -> Result<Asked, Refusal> {
+    let request = client
+        .read_http_head(LONGEST, deadline)
+        .ok_or(Refusal::Unreadable)?;
     parse(&request)
 }
 
 /// Answers a request: the way to its destination is open, or why it is not.
-pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
+pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<&Refusal>) {
     let answer: &[u8] = match refusal {
         None => b"HTTP/1.1 200 Connection established\r\n\r\n",
         Some(Refusal::Unreadable) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
@@ -63,41 +69,37 @@ pub(crate) fn answer(mut client: &TcpStream, refusal: Option<&Refusal>) {
     let _ = client.write_all(answer);
 }
 
-/// Reads up to the end of a request or of an answer and no further, or
-/// `None` when none comes whole before the deadline or within `LONGEST` bytes.
-pub(crate) fn read_request(mut client: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
-    let mut request = Vec::new();
+/// Reads an upstream HTTP proxy's `CONNECT` response head up to `\r\n\r\n`
+/// without consuming any trailing server bytes (such as a server-first banner).
+pub(crate) fn read_upstream_head(mut upstream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
+    let mut response = Vec::new();
     let mut chunk = [0u8; 1024];
-    while request.len() < LONGEST {
+    while response.len() < LONGEST {
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())?;
-        client.set_read_timeout(Some(left)).ok()?;
-        let room = (LONGEST - request.len()).min(chunk.len());
-        // Looks at what has arrived without taking it, since some of it may
-        // come after the request.
-        let arrived = match client.peek(chunk.get_mut(..room)?) {
+        upstream.set_read_timeout(Some(left)).ok()?;
+        let room = (LONGEST - response.len()).min(chunk.len());
+        let arrived = match upstream.peek(chunk.get_mut(..room)?) {
             Ok(0) => return None,
             Ok(arrived) => arrived,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
-        let before = request.len();
-        request.extend_from_slice(chunk.get(..arrived)?);
-        // The end may have started in what was read before.
+        let before = response.len();
+        response.extend_from_slice(chunk.get(..arrived)?);
         let searched = before.saturating_sub(END.len() - 1);
-        let end = request
+        let end = response
             .get(searched..)?
             .windows(END.len())
             .position(|window| window == END)
             .map(|at| searched + at + END.len());
         let taken = end.map_or(arrived, |end| end - before);
-        client.read_exact(chunk.get_mut(..taken)?).ok()?;
+        upstream.read_exact(chunk.get_mut(..taken)?).ok()?;
         if let Some(end) = end {
-            request.truncate(end);
-            // The limit was for the request only.
-            client.set_read_timeout(None).ok()?;
-            return Some(request);
+            response.truncate(end);
+            upstream.set_read_timeout(None).ok()?;
+            return Some(response);
         }
     }
     None

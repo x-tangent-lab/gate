@@ -262,8 +262,8 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wire"
-version = "0.1.0"
-source = "git+ssh://git@github.com/x-tangent-lab/wire.git?tag=v0.1.0#751484fad83e3496d6092a795c7b31fdc87c350d"
+version = "0.2.0"
+source = "git+ssh://git@github.com/x-tangent-lab/wire.git?tag=v0.2.0#deaf436d34b1bc7b909e9164f08b645d0ab71f97"
 dependencies = [
  "libc",
  "rustix",

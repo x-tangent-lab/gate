@@ -12,14 +12,28 @@ mod write;
 
 use std::fmt;
 use std::io;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use wire::Serving;
-use wire::tcp::{self, Connection};
+use wire::vsock::VsockListener;
 
 pub use text::NotADestination;
+pub use wire::Stats;
+pub use wire::tcp::Keepalive;
+pub use wire::vsock;
+
+/// Default time limit for a client to send its complete proxy request.
+pub(crate) const DEFAULT_REQUEST_LIMIT: Duration = Duration::from_secs(10);
+
+/// Default per-address timeout when dialing a destination or upstream proxy.
+pub(crate) const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(10);
+
+/// Default maximum number of concurrent connections served at the same time.
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// A host and a port.
 ///
@@ -80,22 +94,44 @@ pub struct Proxy {
     pub allow: Vec<Destination>,
     /// How long a client may take to send its request.
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
-    #[cfg_attr(feature = "serde", serde(default = "read::ten_seconds"))]
+    #[cfg_attr(feature = "serde", serde(default = "read::request_limit"))]
     pub request_limit: Duration,
     /// How long each address of a destination may take to accept the
     /// connection.
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
-    #[cfg_attr(feature = "serde", serde(default = "read::ten_seconds"))]
+    #[cfg_attr(feature = "serde", serde(default = "read::connect_limit"))]
     pub connect_limit: Duration,
     /// How many connections it serves at the same time. A client that comes
     /// while that many are open waits until one of them has ended.
-    #[cfg_attr(feature = "serde", serde(default = "read::sixty_four"))]
+    #[cfg_attr(feature = "serde", serde(default = "read::max_connections"))]
     pub max_connections: usize,
     /// How long a connection that was let through may be quiet, both ways
     /// together, before it ends. `None` lets it be quiet for as long as it
     /// likes.
     #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
     pub idle_limit: Option<Duration>,
+    /// Hard lifetime limit for a joined connection even while bytes continue
+    /// to flow. `None` sets no lifetime ceiling.
+    #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
+    pub max_duration: Option<Duration>,
+    /// Maximum cumulative bytes carried across both directions for a single
+    /// joined connection. `None` sets no byte cap.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_bytes: Option<u64>,
+    /// TCP keepalive parameters applied to joined TCP sockets. `None` leaves
+    /// keepalive off.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            deserialize_with = "read::keepalive",
+            serialize_with = "write::keepalive"
+        )
+    )]
+    pub keepalive: Option<Keepalive>,
+    /// Optional local IP address to bind outbound TCP connections to.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source: Option<IpAddr>,
     /// Another HTTP proxy to go out through, for a gate that reaches
     /// nothing by itself. Each destination that is let through is asked of
     /// that proxy, which looks its name up and connects to it. `None`
@@ -106,6 +142,23 @@ pub struct Proxy {
     /// the list is let through whatever it leads to.
     #[cfg_attr(feature = "serde", serde(default))]
     pub through: Option<Destination>,
+}
+
+impl Default for Proxy {
+    fn default() -> Proxy {
+        Proxy {
+            allow: Vec::new(),
+            request_limit: DEFAULT_REQUEST_LIMIT,
+            connect_limit: DEFAULT_CONNECT_LIMIT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            idle_limit: None,
+            max_duration: None,
+            max_bytes: None,
+            keepalive: None,
+            source: None,
+            through: None,
+        }
+    }
 }
 
 /// Something that happened to one connection.
@@ -195,17 +248,73 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// A listening stream socket that [`serve`] can accept proxy clients from:
+/// [`TcpListener`], [`UnixListener`], or [`vsock::VsockListener`].
+pub trait Listener: sealed::Listen {}
+
+impl Listener for TcpListener {}
+impl Listener for UnixListener {}
+impl Listener for VsockListener {}
+
+mod sealed {
+    use super::*;
+
+    pub trait Listen: Sized {
+        fn start(self, proxy: Proxy, report: Arc<dyn Fn(Report) + Send + Sync>)
+        -> io::Result<Gate>;
+    }
+
+    impl Listen for TcpListener {
+        fn start(
+            self,
+            proxy: Proxy,
+            report: Arc<dyn Fn(Report) + Send + Sync>,
+        ) -> io::Result<Gate> {
+            start_gate(proxy, report, |max, idle, each| {
+                wire::tcp::serve(self, max, idle, each)
+            })
+        }
+    }
+
+    impl Listen for UnixListener {
+        fn start(
+            self,
+            proxy: Proxy,
+            report: Arc<dyn Fn(Report) + Send + Sync>,
+        ) -> io::Result<Gate> {
+            start_gate(proxy, report, |max, idle, each| {
+                wire::unix::serve(self, max, idle, each)
+            })
+        }
+    }
+
+    impl Listen for VsockListener {
+        fn start(
+            self,
+            proxy: Proxy,
+            report: Arc<dyn Fn(Report) + Send + Sync>,
+        ) -> io::Result<Gate> {
+            start_gate(proxy, report, |max, idle, each| {
+                wire::vsock::serve(self, max, idle, each)
+            })
+        }
+    }
+}
+
 /// A gate that is serving a listening socket.
 ///
-/// Dropping it stops it: the listening socket closes, every connection ends,
-/// and the last reports are made before the drop returns. A connection that
-/// is still being opened ends within the [`Proxy::connect_limit`].
+/// Dropping it stops it immediately: the listening socket closes, every
+/// connection ends, and the last reports are made before the drop returns.
+/// Use [`drain`](Self::drain) to stop accepting new connections while letting
+/// active ones finish first.
 #[derive(Debug)]
 pub struct Gate {
     /// The compiled list that a connection is judged by when it asks.
     allow: Arc<RwLock<Arc<allow::AllowList>>>,
-    /// The serving of the socket, which stops when this is dropped.
-    _serving: Serving,
+    /// Signals workers currently dialing destinations to abort further attempts.
+    stopping: Arc<AtomicBool>,
+    /// The serving of the socket, stopped on `Drop` or drained via `drain`.
+    serving: Option<Serving>,
 }
 
 impl Gate {
@@ -216,68 +325,158 @@ impl Gate {
         let compiled = Arc::new(allow::AllowList::compile(&allow));
         *self.allow.write().unwrap_or_else(PoisonError::into_inner) = compiled;
     }
+
+    /// Returns a live snapshot of connection and byte counters.
+    pub fn stats(&self) -> Stats {
+        self.serving
+            .as_ref()
+            .map(Serving::stats)
+            .unwrap_or_default()
+    }
+
+    /// Stops accepting new connections immediately, lets active connections
+    /// finish up to `timeout` (or indefinitely when `None`), force-closes any
+    /// stragglers once `timeout` elapses, flushes all final reports, and
+    /// returns the final [`Stats`].
+    pub fn drain(mut self, timeout: Option<Duration>) -> Stats {
+        if let Some(serving) = self.serving.take() {
+            serving.drain(timeout)
+        } else {
+            Stats::default()
+        }
+    }
 }
 
-/// Serves `listener` as `proxy`, on threads of its own, and tells `report`
-/// what happens to each connection.
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        drop(self.serving.take());
+    }
+}
+
+/// Serves `listener` (TCP, Unix domain socket, or Linux `AF_VSOCK`) as `proxy`,
+/// on `wire`'s `epoll` + `splice(2)` loop, and tells `report` what happens to
+/// each connection.
 ///
 /// The listening socket may be in any network. `report` is called from the
-/// gate's threads, and a connection waits while it runs.
-pub fn serve(
-    listener: TcpListener,
+/// gate's threads (for `Allowed` and `Refused` on worker threads, and for
+/// `Ended` on the `epoll` loop thread, so it should remain brief and
+/// non-blocking).
+pub fn serve<L: Listener>(
+    listener: L,
     proxy: Proxy,
     report: impl Fn(Report) + Send + Sync + 'static,
 ) -> io::Result<Gate> {
+    listener.start(proxy, Arc::new(report))
+}
+
+fn start_gate<C>(
+    proxy: Proxy,
+    report: Arc<dyn Fn(Report) + Send + Sync>,
+    bind: impl FnOnce(
+        usize,
+        Option<Duration>,
+        Box<dyn Fn(wire::Connection<C>) + Send + Sync>,
+    ) -> io::Result<Serving>,
+) -> io::Result<Gate>
+where
+    C: wire::Stream,
+    for<'a> &'a C: proxy::ClientStream,
+{
     let Proxy {
         allow,
         request_limit,
         connect_limit,
         max_connections,
         idle_limit,
+        max_duration,
+        max_bytes,
+        keepalive,
+        source,
         through,
     } = proxy;
     let allow = Arc::new(RwLock::new(Arc::new(allow::AllowList::compile(&allow))));
     let list = Arc::clone(&allow);
-    let settings = proxy::Settings {
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_stopping = Arc::clone(&stopping);
+    let settings = Arc::new(proxy::Settings {
         request_limit,
         connect_limit,
+        max_duration,
+        max_bytes,
+        keepalive,
+        source,
         through,
-    };
-    let each = move |connection: Connection<'_>| {
+    });
+    let each: Box<dyn Fn(wire::Connection<C>) + Send + Sync> = Box::new(move |connection| {
         // The compiled list as it is when the connection comes, shared by
         // atomic refcount so it can be replaced while this connection opens.
         let allow = Arc::clone(&list.read().unwrap_or_else(PoisonError::into_inner));
-        carry(&allow, &settings, &report, connection);
-    };
-    let serving = tcp::serve(listener, max_connections, idle_limit, each)?;
+        carry(
+            &allow,
+            &settings,
+            &worker_stopping,
+            Arc::clone(&report),
+            connection,
+        );
+    });
+    let serving = bind(max_connections, idle_limit, each)?;
     Ok(Gate {
         allow,
-        _serving: serving,
+        stopping,
+        serving: Some(serving),
     })
 }
 
-/// Serves one connection from its request to its end.
-fn carry(
+/// Serves one connection from its request to handoff on the `epoll` loop.
+fn carry<C>(
     allow: &allow::AllowList,
     settings: &proxy::Settings,
-    report: &dyn Fn(Report),
-    connection: Connection<'_>,
-) {
+    stopping: &AtomicBool,
+    report: Arc<dyn Fn(Report) + Send + Sync>,
+    mut connection: wire::Connection<C>,
+) where
+    C: wire::Stream,
+    for<'a> &'a C: proxy::ClientStream,
+{
     let number = connection.number();
-    let (destination, opened) = proxy::open(allow, settings, connection.client());
-    let tell = |event| {
-        report(Report {
-            connection: number,
-            destination: destination.clone(),
-            event,
-        });
-    };
-    match opened {
-        Ok(reached) => {
-            tell(Event::Allowed);
-            let (sent, received) = connection.join(reached);
-            tell(Event::Ended { sent, received });
+    let proxy::Opened {
+        destination,
+        outcome,
+    } = proxy::open(allow, settings, stopping, connection.client());
+    match outcome {
+        Ok(proxy::Connected { stream, leftover }) => {
+            report(Report {
+                connection: number,
+                destination: destination.clone(),
+                event: Event::Allowed,
+            });
+            if !leftover.is_empty() {
+                connection = connection.prepend(leftover);
+            }
+            if let Some(limit) = settings.max_duration {
+                connection = connection.max_duration(limit);
+            }
+            if let Some(limit) = settings.max_bytes {
+                connection = connection.max_bytes(limit);
+            }
+            if let Some(keepalive) = settings.keepalive {
+                connection = connection.keepalive(keepalive);
+            }
+            connection
+                .on_end(move |sent, received| {
+                    report(Report {
+                        connection: number,
+                        destination,
+                        event: Event::Ended { sent, received },
+                    });
+                })
+                .join(stream);
         }
-        Err(refusal) => tell(Event::Refused(refusal)),
+        Err(refusal) => report(Report {
+            connection: number,
+            destination,
+            event: Event::Refused(refusal),
+        }),
     }
 }

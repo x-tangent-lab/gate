@@ -2,42 +2,206 @@
 //! the connection's request, decides whether its destination is allowed,
 //! connects to it, and answers.
 
-use std::io::{self, ErrorKind, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use wire::tcp::{self, Keepalive};
+use wire::vsock::VsockStream;
+
 use crate::allow::{self, AllowList};
-use crate::http::Asked;
+use crate::http::{Asked, END};
 use crate::{Destination, Refusal, http, socks};
 
-/// Per-proxy immutable dialing settings shared across connections.
+/// Per-proxy immutable dialing and transport settings shared across connections.
 pub(crate) struct Settings {
     pub request_limit: Duration,
     pub connect_limit: Duration,
+    pub max_duration: Option<Duration>,
+    pub max_bytes: Option<u64>,
+    pub keepalive: Option<Keepalive>,
+    pub source: Option<IpAddr>,
     pub through: Option<Destination>,
 }
 
+/// A client stream before handoff to `wire`: supports blocking reads with a
+/// timeout and writes across TCP, Unix domain sockets, and Linux `AF_VSOCK`.
+pub(crate) trait ClientStream: Read + Write {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+impl ClientStream for &TcpStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, dur)
+    }
+}
+
+impl ClientStream for &UnixStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, dur)
+    }
+}
+
+impl ClientStream for &VsockStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        VsockStream::set_read_timeout(self, dur)
+    }
+}
+
+/// Buffered reader over a [`ClientStream`] that detects the protocol without
+/// `peek()` and retains any trailing bytes read past the request so they can
+/// be handed to `wire::Connection::prepend`.
+pub(crate) struct Buffered<S> {
+    stream: S,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<S: ClientStream> Buffered<S> {
+    pub(crate) fn new(stream: S) -> Buffered<S> {
+        Buffered {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// Reads at least one byte before `deadline` without consuming it, and
+    /// returns the first byte.
+    fn peek_first(&mut self, deadline: Instant) -> Option<u8> {
+        if let Some(&first) = self.buf.get(self.pos) {
+            return Some(first);
+        }
+        let mut chunk = [0u8; 1024];
+        let count = self.read_some(&mut chunk, deadline)?;
+        self.buf.extend_from_slice(&chunk[..count]);
+        self.buf.get(self.pos).copied()
+    }
+
+    /// Reads an HTTP request head ending in `\r\n\r\n` of at most `max_len`
+    /// bytes before `deadline`. Bytes read past `\r\n\r\n` remain buffered.
+    pub(crate) fn read_http_head(&mut self, max_len: usize, deadline: Instant) -> Option<Vec<u8>> {
+        let mut searched = self.pos;
+        let mut chunk = [0u8; 1024];
+        loop {
+            let buffered = self.buf.len() - self.pos;
+            let limit = self.pos + buffered.min(max_len);
+            if let Some(at) = self.buf[searched..limit]
+                .windows(END.len())
+                .position(|window| window == END)
+            {
+                let end = searched + at + END.len();
+                let head = self.buf[self.pos..end].to_vec();
+                self.pos = end;
+                self.clear_read_timeout().ok()?;
+                return Some(head);
+            }
+            if buffered >= max_len {
+                return None;
+            }
+            // The end marker may span the boundary between the previous data
+            // and the next chunk.
+            searched = self.buf.len().saturating_sub(END.len() - 1).max(self.pos);
+            let room = (max_len - buffered).min(chunk.len());
+            let count = self.read_some(&mut chunk[..room], deadline)?;
+            self.buf.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    /// Reads exactly `out.len()` bytes before `deadline`, taking buffered
+    /// bytes first and reading any remainder directly from the stream.
+    pub(crate) fn take_exact(&mut self, out: &mut [u8], deadline: Instant) -> Option<()> {
+        let mut taken = 0;
+        let available = self.buf.len() - self.pos;
+        if available > 0 {
+            let from_buf = available.min(out.len());
+            out[..from_buf].copy_from_slice(&self.buf[self.pos..self.pos + from_buf]);
+            self.pos += from_buf;
+            taken = from_buf;
+        }
+        while taken < out.len() {
+            let count = self.read_some(&mut out[taken..], deadline)?;
+            taken += count;
+        }
+        Some(())
+    }
+
+    /// Reads at least one byte into `dst` before `deadline`, retrying `EINTR`.
+    fn read_some(&mut self, dst: &mut [u8], deadline: Instant) -> Option<usize> {
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())?;
+            self.stream.set_read_timeout(Some(left)).ok()?;
+            match self.stream.read(dst) {
+                Ok(0) => return None,
+                Ok(count) => return Some(count),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    pub(crate) fn clear_read_timeout(&self) -> io::Result<()> {
+        self.stream.set_read_timeout(None)
+    }
+
+    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)
+    }
+
+    /// Returns any unread trailing bytes already read past the request.
+    fn into_leftover(self) -> Vec<u8> {
+        if self.pos < self.buf.len() {
+            self.buf[self.pos..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// A dialed connection and any trailing client bytes already buffered past the
+/// proxy request.
+pub(crate) struct Connected {
+    pub stream: TcpStream,
+    pub leftover: Vec<u8>,
+}
+
+/// Outcome of reading one client's proxy request and attempting to reach its
+/// destination.
+pub(crate) struct Opened {
+    pub destination: Option<Destination>,
+    pub outcome: Result<Connected, Refusal>,
+}
+
 /// Opens the destination that `client` asks for. Returns that destination,
-/// if the request could be read, and the connection to it or why there is
-/// none. The client has been answered either way, or its destination is
-/// about to answer it.
-pub(crate) fn open(
+/// if the request could be read, and the connection to it (plus any trailing
+/// client bytes already read) or why there is none. The client has been
+/// answered either way, or its destination is about to answer it.
+pub(crate) fn open<S: ClientStream>(
     allow: &AllowList,
     settings: &Settings,
-    client: &TcpStream,
-) -> (Option<Destination>, Result<TcpStream, Refusal>) {
+    stopping: &AtomicBool,
+    client: S,
+) -> Opened {
     let deadline = Instant::now() + settings.request_limit;
-    let speech = Speech::of(client, deadline);
-    let asked = match speech.read(client, deadline) {
+    let mut client = Buffered::new(client);
+    let speech = Speech::of(&mut client, deadline);
+    let asked = match speech.read(&mut client, deadline) {
         Ok(asked) => asked,
         Err((refusal, answered)) => {
             if !answered {
-                speech.answer(client, Some(&refusal));
+                speech.answer(&mut client, Some(&refusal));
             }
-            return (None, Err(refusal));
+            return Opened {
+                destination: None,
+                outcome: Err(refusal),
+            };
         }
     };
-    let reached = reach(allow, settings, &asked).and_then(|reached| {
+    let reached = reach(allow, settings, stopping, &asked).and_then(|reached| {
         // A request for a page goes on to its destination, which answers
         // it. The proxy answers every other request, and this one too when
         // it cannot go on.
@@ -51,9 +215,13 @@ pub(crate) fn open(
         }
     });
     if asked.page.is_none() || reached.is_err() {
-        speech.answer(client, reached.as_ref().err());
+        speech.answer(&mut client, reached.as_ref().err());
     }
-    (Some(asked.destination), reached)
+    let leftover = client.into_leftover();
+    Opened {
+        destination: Some(asked.destination),
+        outcome: reached.map(|stream| Connected { stream, leftover }),
+    }
 }
 
 /// What a client speaks to the proxy.
@@ -64,32 +232,23 @@ enum Speech {
 
 impl Speech {
     /// What a client speaks, which the first byte it sends tells. The byte
-    /// stays in the connection. A client that sends none in time is
-    /// answered as one of HTTP, which is the proxy's first speech.
-    fn of(client: &TcpStream, deadline: Instant) -> Speech {
-        let mut first = [0];
-        loop {
-            let Some(left) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-            else {
-                return Speech::Http;
-            };
-            if client.set_read_timeout(Some(left)).is_err() {
-                return Speech::Http;
-            }
-            match client.peek(&mut first) {
-                Ok(1) if first[0] == socks::VERSION => return Speech::Socks,
-                Ok(_) => return Speech::Http,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return Speech::Http,
-            }
+    /// stays in the buffer. A client that sends none in time is answered as
+    /// one of HTTP, which is the proxy's first speech.
+    fn of<S: ClientStream>(client: &mut Buffered<S>, deadline: Instant) -> Speech {
+        if client.peek_first(deadline) == Some(socks::VERSION) {
+            Speech::Socks
+        } else {
+            Speech::Http
         }
     }
 
     /// Reads the request that the client opens its connection with.
     /// Returns `(refusal, already_answered)` on error.
-    fn read(&self, client: &TcpStream, deadline: Instant) -> Result<Asked, (Refusal, bool)> {
+    fn read<S: ClientStream>(
+        &self,
+        client: &mut Buffered<S>,
+        deadline: Instant,
+    ) -> Result<Asked, (Refusal, bool)> {
         match self {
             Speech::Http => http::read(client, deadline).map_err(|refusal| (refusal, false)),
             Speech::Socks => socks::read(client, deadline)
@@ -102,7 +261,7 @@ impl Speech {
     }
 
     /// Answers the request of the client.
-    fn answer(&self, client: &TcpStream, refusal: Option<&Refusal>) {
+    fn answer<S: ClientStream>(&self, client: &mut Buffered<S>, refusal: Option<&Refusal>) {
         match self {
             Speech::Http => http::answer(client, refusal),
             Speech::Socks => socks::answer(client, refusal),
@@ -110,15 +269,28 @@ impl Speech {
     }
 }
 
+/// Connects to `address`, optionally binding the outbound socket to `source`.
+fn dial(address: SocketAddr, source: Option<IpAddr>, limit: Duration) -> io::Result<TcpStream> {
+    match source {
+        Some(source) => tcp::connect_from(source, address, limit),
+        None => TcpStream::connect_timeout(&address, limit),
+    }
+}
+
 /// Connects to a destination that the list allows: to the destination
 /// itself, or to the proxy that this one goes out through.
-fn reach(allow: &AllowList, settings: &Settings, asked: &Asked) -> Result<TcpStream, Refusal> {
+fn reach(
+    allow: &AllowList,
+    settings: &Settings,
+    stopping: &AtomicBool,
+    asked: &Asked,
+) -> Result<TcpStream, Refusal> {
     let Destination { host, port } = &asked.destination;
     if !allow.lists(host, *port) {
         return Err(Refusal::NotListed);
     }
     if let Some(other) = &settings.through {
-        return through(other, asked, settings.connect_limit).map_err(Refusal::Unreachable);
+        return through(other, asked, settings, stopping).map_err(Refusal::Unreachable);
     }
     let addresses = (host.as_str(), *port)
         .to_socket_addrs()
@@ -126,6 +298,12 @@ fn reach(allow: &AllowList, settings: &Settings, asked: &Asked) -> Result<TcpStr
     let mut saw_local = false;
     let mut last_error: Option<io::Error> = None;
     for address in addresses {
+        if stopping.load(Ordering::Acquire) {
+            return Err(Refusal::Unreachable(io::Error::new(
+                ErrorKind::Interrupted,
+                "gate is stopping",
+            )));
+        }
         let local = allow::is_local(address.ip());
         if local && !allow.lists_address(address.ip(), *port) {
             saw_local = true;
@@ -133,7 +311,7 @@ fn reach(allow: &AllowList, settings: &Settings, asked: &Asked) -> Result<TcpStr
         }
         // The connection goes to the address that was just checked, so the
         // name cannot lead somewhere else in between.
-        match TcpStream::connect_timeout(&address, settings.connect_limit) {
+        match dial(address, settings.source, settings.connect_limit) {
             Ok(reached) => return Ok(reached),
             Err(error) => last_error = Some(error),
         }
@@ -153,11 +331,19 @@ fn reach(allow: &AllowList, settings: &Settings, asked: &Asked) -> Result<TcpStr
 /// Connects to another proxy. For a request to connect, asks it for the
 /// destination, and returns once it has opened the way there. A request
 /// for a page is not asked for: it goes on to that proxy as it is.
-fn through(other: &Destination, asked: &Asked, limit: Duration) -> io::Result<TcpStream> {
+fn through(
+    other: &Destination,
+    asked: &Asked,
+    settings: &Settings,
+    stopping: &AtomicBool,
+) -> io::Result<TcpStream> {
     let mut unreachable = io::Error::new(ErrorKind::NotFound, "the proxy has no address");
     let mut reached = None;
     for address in (other.host.as_str(), other.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, limit) {
+        if stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "gate is stopping"));
+        }
+        match dial(address, settings.source, settings.connect_limit) {
             Ok(connected) => {
                 reached = Some(connected);
                 break;
@@ -178,7 +364,8 @@ fn through(other: &Destination, asked: &Asked, limit: Duration) -> io::Result<Tc
             "the proxy it goes out through said nothing",
         )
     };
-    let answer = http::read_request(&reached, Instant::now() + limit).ok_or_else(silent)?;
+    let answer = http::read_upstream_head(&reached, Instant::now() + settings.connect_limit)
+        .ok_or_else(silent)?;
     parse_connect_answer(&answer)?;
     Ok(reached)
 }
