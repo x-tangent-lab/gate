@@ -2,12 +2,10 @@
 //! destination, which asks to connect to it or for a page of it, and
 //! answering it.
 
-use std::io::{ErrorKind, Read};
-use std::net::TcpStream;
 use std::time::Instant;
 
 use crate::proxy::{Buffered, ClientStream};
-use crate::text::{Host, base64_encode, host_and_port, name};
+use crate::text::{Host, base64_decode, base64_encode, host_and_port, name};
 use crate::{Credentials, Destination, Refusal};
 
 /// A request is given up once more than this many bytes have come without
@@ -26,6 +24,9 @@ pub(crate) struct Asked {
     /// anything else. Whoever it goes on to then answers the client. It is
     /// `None` for a request to connect, which the proxy answers.
     pub page: Option<Page>,
+    /// Validated `(username, password)` decoded from a single
+    /// `Proxy-Authorization: Basic ...` header, if present and well-formed.
+    pub basic_auth: Option<(String, String)>,
 }
 
 /// A request for a page, in the two forms it goes on in.
@@ -60,6 +61,9 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
         Some(Refusal::NotATunnel) => {
             b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nContent-Length: 0\r\n\r\n"
         }
+        Some(Refusal::AuthRequired) => {
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"gate\"\r\nContent-Length: 0\r\n\r\n"
+        }
         Some(Refusal::NotListed | Refusal::Denied | Refusal::Local) => {
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
         }
@@ -92,40 +96,42 @@ pub(crate) fn with_proxy_authorization(page: &[u8], creds: &Credentials) -> Vec<
     out
 }
 
-/// Reads an upstream HTTP proxy's `CONNECT` response head up to `\r\n\r\n`
-/// without consuming any trailing server bytes (such as a server-first banner).
-pub(crate) fn read_upstream_head(mut upstream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
-    let mut response = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while response.len() < LONGEST {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())?;
-        upstream.set_read_timeout(Some(left)).ok()?;
-        let room = (LONGEST - response.len()).min(chunk.len());
-        let arrived = match upstream.peek(chunk.get_mut(..room)?) {
-            Ok(0) => return None,
-            Ok(arrived) => arrived,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        let before = response.len();
-        response.extend_from_slice(chunk.get(..arrived)?);
-        let searched = before.saturating_sub(END.len() - 1);
-        let end = response
-            .get(searched..)?
-            .windows(END.len())
-            .position(|window| window == END)
-            .map(|at| searched + at + END.len());
-        let taken = end.map_or(arrived, |end| end - before);
-        upstream.read_exact(chunk.get_mut(..taken)?).ok()?;
-        if let Some(end) = end {
-            response.truncate(end);
-            upstream.set_read_timeout(None).ok()?;
-            return Some(response);
+/// Extracts `(username, password)` from a single unambiguous
+/// `Proxy-Authorization: Basic <base64>` header. Returns `None` if absent,
+/// duplicated, folded, non-Basic, or malformed.
+fn extract_basic_auth(headers: &str) -> Option<(String, String)> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    let mut in_auth = false;
+    for line in headers.split("\r\n") {
+        if line.starts_with([' ', '\t']) {
+            if in_auth {
+                return None;
+            }
+            continue;
+        }
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+            in_auth = true;
+        } else {
+            in_auth = false;
         }
     }
-    None
+    let value = found?.trim_ascii();
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64_decode(token.trim_ascii_start())?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (user, pass) = text.split_once(':')?;
+    Some((user.to_owned(), pass.to_owned()))
 }
 
 /// Reads a request by its first line, such as
@@ -154,11 +160,13 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     if !is_token(method) {
         return Err(Refusal::Unreadable);
     }
+    let basic_auth = extract_basic_auth(headers);
     if method == "CONNECT" {
         let destination = destination(target).ok_or(Refusal::Unreadable)?;
         return Ok(Asked {
             destination,
             page: None,
+            basic_auth,
         });
     }
     // Any other request is for a page, which names its destination with
@@ -189,6 +197,7 @@ fn parse(request: &[u8]) -> Result<Asked, Refusal> {
     Ok(Asked {
         destination,
         page: Some(page),
+        basic_auth,
     })
 }
 
@@ -505,5 +514,34 @@ mod tests {
     fn bytes_that_are_not_text_are_unreadable() {
         let request = b"CONNECT \xff:443 HTTP/1.1\r\n\r\n";
         assert!(matches!(parse(request), Err(Refusal::Unreadable)));
+    }
+
+    #[test]
+    fn extracts_basic_proxy_authorization_and_rejects_ambiguous_headers() {
+        let valid = b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: basic YWxpY2U6c2VjcmV0\r\n\r\n";
+        let asked = parse(valid).unwrap();
+        assert_eq!(asked.basic_auth, Some(("alice".into(), "secret".into())));
+
+        // Password containing colons and empty password both work.
+        let colon_pw = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            base64_encode(b"alice:a:b:c")
+        );
+        assert_eq!(
+            parse(colon_pw.as_bytes()).unwrap().basic_auth,
+            Some(("alice".into(), "a:b:c".into()))
+        );
+
+        // Missing, non-Basic, invalid base64, no colon, duplicate, or folded -> None.
+        for req in [
+            "CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer tok\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic not-b64\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U=\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic\r\n YWxpY2U6c2VjcmV0\r\n\r\n",
+        ] {
+            assert_eq!(parse(req.as_bytes()).unwrap().basic_auth, None, "{req:?}");
+        }
     }
 }

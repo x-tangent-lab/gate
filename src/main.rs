@@ -251,6 +251,9 @@ impl Output {
         if let Some(peer) = &report.peer {
             fields.push_str(&format!(r#","peer":"{}""#, json_escape(peer)));
         }
+        if let Some(identity) = &report.identity {
+            fields.push_str(&format!(r#","identity":"{}""#, json_escape(identity)));
+        }
         if let Some(protocol) = report.protocol {
             fields.push_str(&format!(r#","protocol":"{protocol}""#));
         }
@@ -270,6 +273,7 @@ impl Output {
             Event::Refused(why) => {
                 let kind = match why {
                     Refusal::Unreadable => "unreadable",
+                    Refusal::AuthRequired => "auth-required",
                     Refusal::NotATunnel => "not-a-tunnel",
                     Refusal::NotListed => "not-listed",
                     Refusal::Denied => "denied",

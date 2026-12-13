@@ -1,6 +1,7 @@
 //! What a proxy does with one connection before any byte is copied: it reads
-//! the connection's request, evaluates policy and rules, connects directly or
-//! via an upstream proxy, and answers.
+//! the connection's request, authenticates the client when configured,
+//! evaluates policy and rules, dials directly or via an upstream proxy
+//! (TCP, Unix, or `AF_VSOCK`), and answers.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -15,12 +16,10 @@ use wire::vsock::VsockStream;
 use crate::allow::{self, RuleSet, Verdict};
 use crate::http::{Asked, END};
 use crate::{
-    Decision, Destination, Overrides, Protocol, Refusal, Request, Upstream, UpstreamScheme, http,
+    Authenticator, Decision, Destination, DialContext, Dialed, Dialer, DirectDialer, Outbound,
+    Overrides, Policy, Protocol, Refusal, Request, Upstream, UpstreamScheme, UpstreamTarget, http,
     socks,
 };
-
-/// Caller-supplied custom policy callback type.
-pub(crate) type PolicyFn = dyn Fn(Request<'_>) -> Decision + Send + Sync;
 
 /// Per-proxy immutable dialing and transport settings shared across connections.
 pub(crate) struct Settings {
@@ -33,9 +32,9 @@ pub(crate) struct Settings {
     pub through: Option<Upstream>,
 }
 
-/// A client stream before handoff to `wire`: supports blocking reads with a
-/// timeout, writes, and optional peer address lookup across TCP, Unix domain
-/// sockets, and Linux `AF_VSOCK`.
+/// A stream before handoff to `wire`: supports blocking reads with a timeout,
+/// writes, and optional peer address lookup across TCP, Unix domain sockets,
+/// and Linux `AF_VSOCK`.
 pub(crate) trait ClientStream: Read + Write {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
     fn peer_label(&self) -> Option<String>;
@@ -73,9 +72,55 @@ impl ClientStream for &VsockStream {
     }
 }
 
-/// Buffered reader over a [`ClientStream`] that detects the protocol without
-/// `peek()` and retains any trailing bytes read past the request so they can
-/// be handed to `wire::Connection::prepend`.
+impl Read for &Outbound {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Outbound::Tcp(stream) => (&*stream).read(buf),
+            Outbound::Unix(stream) => (&*stream).read(buf),
+            Outbound::Vsock(stream) => (&*stream).read(buf),
+        }
+    }
+}
+
+impl Write for &Outbound {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Outbound::Tcp(stream) => (&*stream).write(buf),
+            Outbound::Unix(stream) => (&*stream).write(buf),
+            Outbound::Vsock(stream) => (&*stream).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Outbound::Tcp(stream) => (&*stream).flush(),
+            Outbound::Unix(stream) => (&*stream).flush(),
+            Outbound::Vsock(stream) => (&*stream).flush(),
+        }
+    }
+}
+
+impl ClientStream for &Outbound {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Outbound::Tcp(stream) => stream.set_read_timeout(dur),
+            Outbound::Unix(stream) => stream.set_read_timeout(dur),
+            Outbound::Vsock(stream) => stream.set_read_timeout(dur),
+        }
+    }
+
+    fn peer_label(&self) -> Option<String> {
+        match self {
+            Outbound::Tcp(stream) => stream.peer_label(),
+            Outbound::Unix(stream) => stream.peer_label(),
+            Outbound::Vsock(stream) => stream.peer_label(),
+        }
+    }
+}
+
+/// Buffered reader over a [`ClientStream`] that detects protocols without
+/// `peek()` and retains any trailing bytes read past a handshake so they can
+/// be handed to `wire::Connection::prepend` or `prepend_to_client`.
 pub(crate) struct Buffered<S> {
     stream: S,
     buf: Vec<u8>,
@@ -103,8 +148,8 @@ impl<S: ClientStream> Buffered<S> {
         self.buf.get(self.pos).copied()
     }
 
-    /// Reads an HTTP request head ending in `\r\n\r\n` of at most `max_len`
-    /// bytes before `deadline`. Bytes read past `\r\n\r\n` remain buffered.
+    /// Reads an HTTP head ending in `\r\n\r\n` of at most `max_len` bytes
+    /// before `deadline`. Bytes read past `\r\n\r\n` remain buffered.
     pub(crate) fn read_http_head(&mut self, max_len: usize, deadline: Instant) -> Option<Vec<u8>> {
         let mut searched = self.pos;
         let mut chunk = [0u8; 1024];
@@ -151,6 +196,43 @@ impl<S: ClientStream> Buffered<S> {
         Some(())
     }
 
+    /// Reads exactly `out.len()` bytes before `deadline`, preserving the I/O
+    /// error kind for upstream proxy handshakes.
+    pub(crate) fn take_exact_io(&mut self, out: &mut [u8], deadline: Instant) -> io::Result<()> {
+        let mut taken = 0;
+        let available = self.buf.len() - self.pos;
+        if available > 0 {
+            let from_buf = available.min(out.len());
+            out[..from_buf].copy_from_slice(&self.buf[self.pos..self.pos + from_buf]);
+            self.pos += from_buf;
+            taken = from_buf;
+        }
+        while taken < out.len() {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "the proxy it goes out through said nothing",
+                ));
+            };
+            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read(&mut out[taken..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "the proxy it goes out through closed the connection",
+                    ));
+                }
+                Ok(count) => taken += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Reads at least one byte into `dst` before `deadline`, retrying `EINTR`.
     fn read_some(&mut self, dst: &mut [u8], deadline: Instant) -> Option<usize> {
         loop {
@@ -175,8 +257,8 @@ impl<S: ClientStream> Buffered<S> {
         self.stream.write_all(bytes)
     }
 
-    /// Returns any unread trailing bytes already read past the request.
-    fn into_leftover(self) -> Vec<u8> {
+    /// Returns any unread trailing bytes already read past the handshake.
+    pub(crate) fn into_leftover(self) -> Vec<u8> {
         if self.pos < self.buf.len() {
             self.buf[self.pos..].to_vec()
         } else {
@@ -185,11 +267,12 @@ impl<S: ClientStream> Buffered<S> {
     }
 }
 
-/// A dialed connection, any trailing client bytes already buffered past the
-/// proxy request, the resolved IP when known, and any per-connection overrides.
+/// A dialed connection, any trailing bytes already buffered in either
+/// direction, the resolved IP when known, and any per-connection overrides.
 pub(crate) struct Connected {
-    pub stream: TcpStream,
+    pub stream: Outbound,
     pub leftover: Vec<u8>,
+    pub prepend_to_client: Vec<u8>,
     pub resolved: Option<IpAddr>,
     pub overrides: Overrides,
 }
@@ -198,6 +281,7 @@ pub(crate) struct Connected {
 /// destination.
 pub(crate) struct Opened {
     pub peer: Option<String>,
+    pub identity: Option<String>,
     pub protocol: Option<Protocol>,
     pub destination: Option<Destination>,
     pub outcome: Result<Connected, Refusal>,
@@ -207,11 +291,14 @@ pub(crate) struct Opened {
 /// the dialed connection (plus buffered trailing bytes and overrides) or the
 /// refusal reason. The client has been answered either way, or its destination
 /// is about to answer it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open<S: ClientStream>(
     number: u64,
     rules: &RuleSet,
     settings: &Settings,
-    policy: Option<&PolicyFn>,
+    authenticator: Option<&dyn Authenticator>,
+    policy: Option<&dyn Policy>,
+    dialer: &dyn Dialer,
     stopping: &AtomicBool,
     client: S,
 ) -> Opened {
@@ -219,9 +306,13 @@ pub(crate) fn open<S: ClientStream>(
     let deadline = Instant::now() + settings.request_limit;
     let mut client = Buffered::new(client);
     let (speech, saw_byte) = Speech::of(&mut client, deadline);
-    let asked = match speech.read(&mut client, deadline) {
-        Ok(asked) => asked,
-        Err((refusal, answered)) => {
+    let (asked, identity) = match speech.read(&mut client, authenticator, deadline) {
+        Ok(pair) => pair,
+        Err(ReadFailure {
+            refusal,
+            answered,
+            identity,
+        }) => {
             if !answered {
                 speech.answer(&mut client, Some(&refusal));
             }
@@ -232,6 +323,7 @@ pub(crate) fn open<S: ClientStream>(
             };
             return Opened {
                 peer,
+                identity,
                 protocol,
                 destination: None,
                 outcome: Err(refusal),
@@ -244,13 +336,40 @@ pub(crate) fn open<S: ClientStream>(
         (Speech::Http, false) => Protocol::HttpConnect,
     };
 
+    // For HTTP, authenticate client Basic credentials when an authenticator is
+    // installed (SOCKS 5 already authenticated during RFC 1929 handshake).
+    let identity = match (&speech, authenticator) {
+        (Speech::Http, Some(auth)) => {
+            let verified = asked
+                .basic_auth
+                .as_ref()
+                .and_then(|(user, pass)| auth.authenticate(user, pass));
+            let Some(id) = verified else {
+                let refusal = Refusal::AuthRequired;
+                speech.answer(&mut client, Some(&refusal));
+                return Opened {
+                    peer,
+                    identity: None,
+                    protocol: Some(protocol),
+                    destination: Some(asked.destination),
+                    outcome: Err(refusal),
+                };
+            };
+            Some(id)
+        }
+        _ => identity,
+    };
+
+    let request = Request {
+        connection: number,
+        peer: peer.as_deref(),
+        identity: identity.as_deref(),
+        protocol,
+        destination: &asked.destination,
+    };
+
     let decision = match policy {
-        Some(decide) => decide(Request {
-            connection: number,
-            peer: peer.as_deref(),
-            protocol,
-            destination: &asked.destination,
-        }),
+        Some(policy) => policy.decide(&request),
         None => Decision::Defer,
     };
 
@@ -262,6 +381,7 @@ pub(crate) fn open<S: ClientStream>(
             speech.answer(&mut client, Some(&refusal));
             return Opened {
                 peer,
+                identity,
                 protocol: Some(protocol),
                 destination: Some(asked.destination),
                 outcome: Err(refusal),
@@ -269,34 +389,72 @@ pub(crate) fn open<S: ClientStream>(
         }
     };
 
-    let reached =
-        reach(rules, settings, stopping, &asked, policy_allowed).and_then(|(stream, resolved)| {
-            // A request for a page goes on to its destination (origin form
-            // directly or via SOCKS 5; proxy form with optional auth via HTTP
-            // upstream). The proxy answers every other request, and this one
-            // too when it cannot go on.
-            if let Some(page) = asked.page.as_ref() {
-                let bytes: &[u8];
-                let owned: Vec<u8>;
-                match &settings.through {
-                    Some(upstream) if upstream.scheme == UpstreamScheme::Http => {
-                        if let Some(creds) = &upstream.credentials {
-                            owned = http::with_proxy_authorization(&page.for_a_proxy, creds);
-                            bytes = &owned;
-                        } else {
-                            bytes = &page.for_a_proxy;
-                        }
-                    }
-                    _ => {
-                        bytes = &page.for_its_server;
+    if !policy_allowed {
+        let refusal = match rules.check(asked.destination.host(), asked.destination.port()) {
+            Verdict::Allowed => None,
+            Verdict::NotListed => Some(Refusal::NotListed),
+            Verdict::Denied => Some(Refusal::Denied),
+        };
+        if let Some(refusal) = refusal {
+            speech.answer(&mut client, Some(&refusal));
+            return Opened {
+                peer,
+                identity,
+                protocol: Some(protocol),
+                destination: Some(asked.destination),
+                outcome: Err(refusal),
+            };
+        }
+    }
+
+    let effective_through = match &overrides.through {
+        Some(overridden) => overridden.as_ref(),
+        None => settings.through.as_ref(),
+    };
+    let effective_source = match overrides.source {
+        Some(overridden) => overridden,
+        None => settings.source,
+    };
+
+    let dial_ctx = DialContext {
+        request: &request,
+        connect_limit: settings.connect_limit,
+        source: effective_source,
+        through: effective_through,
+        plain_http: asked.page.is_some(),
+        rules,
+        policy,
+        policy_allowed,
+        stopping,
+    };
+
+    let reached = dialer.dial(&dial_ctx).and_then(|dialed| {
+        // A request for a page goes on to its destination (origin form
+        // directly or via SOCKS 5; proxy form with optional auth via HTTP
+        // upstream). The proxy answers every other request, and this one
+        // too when it cannot go on.
+        if let Some(page) = asked.page.as_ref() {
+            let bytes: &[u8];
+            let owned: Vec<u8>;
+            match effective_through {
+                Some(upstream) if upstream.scheme == UpstreamScheme::Http => {
+                    if let Some(creds) = &upstream.credentials {
+                        owned = http::with_proxy_authorization(&page.for_a_proxy, creds);
+                        bytes = &owned;
+                    } else {
+                        bytes = &page.for_a_proxy;
                     }
                 }
-                if let Err(error) = (&stream).write_all(bytes) {
-                    return Err(Refusal::Unreachable(error));
+                _ => {
+                    bytes = &page.for_its_server;
                 }
             }
-            Ok((stream, resolved))
-        });
+            if let Err(error) = (&dialed.stream).write_all(bytes) {
+                return Err(Refusal::Unreachable(error));
+            }
+        }
+        Ok(dialed)
+    });
 
     if asked.page.is_none() || reached.is_err() {
         speech.answer(&mut client, reached.as_ref().err());
@@ -304,15 +462,24 @@ pub(crate) fn open<S: ClientStream>(
     let leftover = client.into_leftover();
     Opened {
         peer,
+        identity,
         protocol: Some(protocol),
         destination: Some(asked.destination),
-        outcome: reached.map(|(stream, resolved)| Connected {
-            stream,
+        outcome: reached.map(|dialed| Connected {
+            stream: dialed.stream,
             leftover,
-            resolved,
+            prepend_to_client: dialed.prepend_to_client,
+            resolved: dialed.resolved,
             overrides,
         }),
     }
+}
+
+/// Failure while reading a client's opening handshake/request.
+struct ReadFailure {
+    refusal: Refusal,
+    answered: bool,
+    identity: Option<String>,
 }
 
 /// What a client speaks to the proxy.
@@ -333,20 +500,36 @@ impl Speech {
     }
 
     /// Reads the request that the client opens its connection with.
-    /// Returns `(refusal, already_answered)` on error.
     fn read<S: ClientStream>(
         &self,
         client: &mut Buffered<S>,
+        authenticator: Option<&dyn Authenticator>,
         deadline: Instant,
-    ) -> Result<Asked, (Refusal, bool)> {
+    ) -> Result<(Asked, Option<String>), ReadFailure> {
         match self {
-            Speech::Http => http::read(client, deadline).map_err(|refusal| (refusal, false)),
-            Speech::Socks => socks::read(client, deadline)
-                .map(|destination| Asked {
-                    destination,
-                    page: None,
+            Speech::Http => http::read(client, deadline)
+                .map(|asked| (asked, None))
+                .map_err(|refusal| ReadFailure {
+                    refusal,
+                    answered: false,
+                    identity: None,
+                }),
+            Speech::Socks => socks::read(client, authenticator, deadline)
+                .map(|(destination, identity)| {
+                    (
+                        Asked {
+                            destination,
+                            page: None,
+                            basic_auth: None,
+                        },
+                        identity,
+                    )
                 })
-                .map_err(|err| (err.refusal, err.answered)),
+                .map_err(|err| ReadFailure {
+                    refusal: err.refusal,
+                    answered: err.answered,
+                    identity: err.identity,
+                }),
         }
     }
 
@@ -359,103 +542,115 @@ impl Speech {
     }
 }
 
-/// Connects to `address`, optionally binding the outbound socket to `source`.
-fn dial(address: SocketAddr, source: Option<IpAddr>, limit: Duration) -> io::Result<TcpStream> {
+impl DialContext<'_> {
+    /// Checks a resolved IP address against any installed
+    /// [`Policy::check_resolved`], `deny` rules, and local-address safety
+    /// protections. Custom [`Dialer`] implementations that resolve hostnames
+    /// should call this on each candidate IP before dialing it.
+    pub fn check_address(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let canonical = ip.to_canonical();
+        let port = self.request.destination.port;
+        if let Some(policy) = self.policy
+            && let Some(allowed) = policy.check_resolved(self.request, canonical)
+        {
+            return if allowed {
+                Ok(())
+            } else {
+                Err(Refusal::Denied)
+            };
+        }
+        if !self.policy_allowed && self.rules.denies_address(canonical, port) {
+            return Err(Refusal::Denied);
+        }
+        if allow::is_local(canonical) {
+            let asked_ip = self
+                .request
+                .destination
+                .host
+                .parse::<IpAddr>()
+                .ok()
+                .map(|addr| addr.to_canonical());
+            let explicit_by_policy = self.policy_allowed && asked_ip == Some(canonical);
+            if !explicit_by_policy && !self.rules.allows_local_address(canonical, port) {
+                return Err(Refusal::Local);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the [`Gate`](crate::Gate) is stopping, so multi-address dial
+    /// loops can abort early without attempting further addresses.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+}
+
+impl Dialer for DirectDialer {
+    fn dial(&self, context: &DialContext<'_>) -> Result<Dialed, Refusal> {
+        if let Some(upstream) = context.through {
+            return match upstream.scheme {
+                UpstreamScheme::Http => {
+                    through_http(upstream, context).map_err(Refusal::Unreachable)
+                }
+                UpstreamScheme::Socks5h => {
+                    through_socks5(upstream, None, context).map_err(Refusal::Unreachable)
+                }
+                UpstreamScheme::Socks5 => {
+                    let resolved = resolve_allowed(context)?;
+                    let mut last_error = None;
+                    for addr in resolved {
+                        if context.is_stopping() {
+                            return Err(Refusal::Unreachable(io::Error::new(
+                                ErrorKind::Interrupted,
+                                "gate is stopping",
+                            )));
+                        }
+                        match through_socks5(upstream, Some(addr.ip()), context) {
+                            Ok(dialed) => return Ok(dialed.resolved(addr.ip())),
+                            Err(err) => last_error = Some(err),
+                        }
+                    }
+                    Err(Refusal::Unreachable(last_error.unwrap_or_else(|| {
+                        io::Error::new(ErrorKind::NotFound, "destination has no address")
+                    })))
+                }
+            };
+        }
+
+        let allowed = resolve_allowed(context)?;
+        let mut last_error: Option<io::Error> = None;
+        for address in allowed {
+            if context.is_stopping() {
+                return Err(Refusal::Unreachable(io::Error::new(
+                    ErrorKind::Interrupted,
+                    "gate is stopping",
+                )));
+            }
+            // The connection goes to the address that was just checked, so the
+            // name cannot lead somewhere else in between.
+            match dial_tcp(address, context.source, context.connect_limit) {
+                Ok(reached) => return Ok(Dialed::new(reached).resolved(address.ip())),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(Refusal::Unreachable(last_error.unwrap_or_else(|| {
+            io::Error::new(ErrorKind::NotFound, "destination has no address")
+        })))
+    }
+}
+
+/// Connects to `address`, optionally binding the outbound TCP socket to `source`.
+fn dial_tcp(address: SocketAddr, source: Option<IpAddr>, limit: Duration) -> io::Result<TcpStream> {
     match source {
         Some(source) => tcp::connect_from(source, address, limit),
         None => TcpStream::connect_timeout(&address, limit),
     }
 }
 
-/// Connects to a destination that policy/rules allow: directly, or via an
-/// upstream HTTP or SOCKS 5 proxy. Returns the stream and resolved IP (when
-/// known locally).
-fn reach(
-    rules: &RuleSet,
-    settings: &Settings,
-    stopping: &AtomicBool,
-    asked: &Asked,
-    policy_allowed: bool,
-) -> Result<(TcpStream, Option<IpAddr>), Refusal> {
-    let Destination { host, port } = &asked.destination;
-    if !policy_allowed {
-        match rules.check(host, *port) {
-            Verdict::Allowed => {}
-            Verdict::NotListed => return Err(Refusal::NotListed),
-            Verdict::Denied => return Err(Refusal::Denied),
-        }
-    }
-
-    if let Some(upstream) = &settings.through {
-        return match upstream.scheme {
-            UpstreamScheme::Http => {
-                let stream = through_http(upstream, asked, settings, stopping)
-                    .map_err(Refusal::Unreachable)?;
-                Ok((stream, None))
-            }
-            UpstreamScheme::Socks5h => {
-                let stream = through_socks5(upstream, &asked.destination, None, settings, stopping)
-                    .map_err(Refusal::Unreachable)?;
-                Ok((stream, None))
-            }
-            UpstreamScheme::Socks5 => {
-                let resolved = resolve_allowed(rules, &asked.destination, policy_allowed)?;
-                let mut last_error = None;
-                for addr in resolved {
-                    if stopping.load(Ordering::Acquire) {
-                        return Err(Refusal::Unreachable(io::Error::new(
-                            ErrorKind::Interrupted,
-                            "gate is stopping",
-                        )));
-                    }
-                    match through_socks5(
-                        upstream,
-                        &asked.destination,
-                        Some(addr.ip()),
-                        settings,
-                        stopping,
-                    ) {
-                        Ok(stream) => return Ok((stream, Some(addr.ip()))),
-                        Err(err) => last_error = Some(err),
-                    }
-                }
-                Err(Refusal::Unreachable(last_error.unwrap_or_else(|| {
-                    io::Error::new(ErrorKind::NotFound, "destination has no address")
-                })))
-            }
-        };
-    }
-
-    let allowed = resolve_allowed(rules, &asked.destination, policy_allowed)?;
-    let mut last_error: Option<io::Error> = None;
-    for address in allowed {
-        if stopping.load(Ordering::Acquire) {
-            return Err(Refusal::Unreachable(io::Error::new(
-                ErrorKind::Interrupted,
-                "gate is stopping",
-            )));
-        }
-        // The connection goes to the address that was just checked, so the
-        // name cannot lead somewhere else in between.
-        match dial(address, settings.source, settings.connect_limit) {
-            Ok(reached) => return Ok((reached, Some(address.ip()))),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(Refusal::Unreachable(last_error.unwrap_or_else(|| {
-        io::Error::new(ErrorKind::NotFound, "destination has no address")
-    })))
-}
-
-/// Resolves `destination` and filters out any resolved addresses forbidden by
-/// `deny` rules or local-address safety checks.
-fn resolve_allowed(
-    rules: &RuleSet,
-    destination: &Destination,
-    policy_allowed: bool,
-) -> Result<Vec<SocketAddr>, Refusal> {
-    let Destination { host, port } = destination;
-    let asked_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+/// Resolves `context.request.destination` and filters candidate addresses
+/// through [`DialContext::check_address`].
+fn resolve_allowed(context: &DialContext<'_>) -> Result<Vec<SocketAddr>, Refusal> {
+    let Destination { host, port } = context.request.destination;
     let addresses = (host.as_str(), *port)
         .to_socket_addrs()
         .map_err(Refusal::Unreachable)?;
@@ -463,19 +658,12 @@ fn resolve_allowed(
     let mut saw_denied = false;
     let mut saw_local = false;
     for address in addresses {
-        let canonical = address.ip().to_canonical();
-        if !policy_allowed && rules.denies_address(canonical, *port) {
-            saw_denied = true;
-            continue;
+        match context.check_address(address.ip()) {
+            Ok(()) => allowed.push(address),
+            Err(Refusal::Denied) => saw_denied = true,
+            Err(Refusal::Local) => saw_local = true,
+            Err(other) => return Err(other),
         }
-        if allow::is_local(canonical) {
-            let explicit_by_policy = policy_allowed && asked_ip == Some(canonical);
-            if !explicit_by_policy && !rules.allows_local_address(canonical, *port) {
-                saw_local = true;
-                continue;
-            }
-        }
-        allowed.push(address);
     }
     if !allowed.is_empty() {
         Ok(allowed)
@@ -491,79 +679,81 @@ fn resolve_allowed(
     }
 }
 
-/// Dials an upstream proxy TCP connection across its resolved addresses.
-fn dial_upstream(
-    upstream: &Upstream,
-    settings: &Settings,
-    stopping: &AtomicBool,
-) -> io::Result<TcpStream> {
-    let mut unreachable = io::Error::new(ErrorKind::NotFound, "the proxy has no address");
-    for address in (
-        upstream.destination.host.as_str(),
-        upstream.destination.port,
-    )
-        .to_socket_addrs()?
-    {
-        if stopping.load(Ordering::Acquire) {
-            return Err(io::Error::new(ErrorKind::Interrupted, "gate is stopping"));
+/// Dials an upstream proxy over TCP, Unix domain socket, or Linux `AF_VSOCK`.
+fn dial_upstream(upstream: &Upstream, context: &DialContext<'_>) -> io::Result<Outbound> {
+    if context.is_stopping() {
+        return Err(io::Error::new(ErrorKind::Interrupted, "gate is stopping"));
+    }
+    match &upstream.target {
+        UpstreamTarget::Tcp(dst) => {
+            let mut unreachable = io::Error::new(ErrorKind::NotFound, "the proxy has no address");
+            for address in (dst.host(), dst.port()).to_socket_addrs()? {
+                if context.is_stopping() {
+                    return Err(io::Error::new(ErrorKind::Interrupted, "gate is stopping"));
+                }
+                match dial_tcp(address, context.source, context.connect_limit) {
+                    Ok(connected) => return Ok(Outbound::Tcp(connected)),
+                    Err(error) => unreachable = error,
+                }
+            }
+            Err(unreachable)
         }
-        match dial(address, settings.source, settings.connect_limit) {
-            Ok(connected) => return Ok(connected),
-            Err(error) => unreachable = error,
+        UpstreamTarget::Unix(path) => UnixStream::connect(path).map(Outbound::Unix),
+        UpstreamTarget::Vsock(addr) => {
+            VsockStream::connect_timeout(*addr, context.connect_limit).map(Outbound::Vsock)
         }
     }
-    Err(unreachable)
 }
 
-/// Connects through an upstream HTTP proxy (`CONNECT` or plain HTTP).
-fn through_http(
-    other: &Upstream,
-    asked: &Asked,
-    settings: &Settings,
-    stopping: &AtomicBool,
-) -> io::Result<TcpStream> {
-    let reached = dial_upstream(other, settings, stopping)?;
-    if asked.page.is_some() {
-        return Ok(reached);
+/// Connects through an upstream HTTP proxy (`CONNECT` or plain HTTP) over
+/// TCP, Unix, or Linux `AF_VSOCK`.
+fn through_http(other: &Upstream, context: &DialContext<'_>) -> io::Result<Dialed> {
+    let reached = dial_upstream(other, context)?;
+    if context.plain_http {
+        return Ok(Dialed::new(reached));
     }
-    let destination = &asked.destination;
+    let destination = context.request.destination;
     let auth = other
         .credentials
         .as_ref()
         .map(http::proxy_authorization)
         .unwrap_or_default();
     let request = format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n{auth}\r\n");
-    (&reached).write_all(request.as_bytes())?;
-    let silent = || {
-        io::Error::new(
-            ErrorKind::TimedOut,
-            "the proxy it goes out through said nothing",
-        )
+    let leftover = {
+        let mut upstream = Buffered::new(&reached);
+        upstream.write_all(request.as_bytes())?;
+        let silent = || {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                "the proxy it goes out through said nothing",
+            )
+        };
+        let answer = upstream
+            .read_http_head(http::LONGEST, Instant::now() + context.connect_limit)
+            .ok_or_else(silent)?;
+        parse_connect_answer(&answer)?;
+        upstream.into_leftover()
     };
-    let answer = http::read_upstream_head(&reached, Instant::now() + settings.connect_limit)
-        .ok_or_else(silent)?;
-    parse_connect_answer(&answer)?;
-    Ok(reached)
+    Ok(Dialed::new(reached).prepend_to_client(leftover))
 }
 
-/// Connects through an upstream SOCKS 5 proxy (`socks5h://` or `socks5://`).
+/// Connects through an upstream SOCKS 5 proxy (`socks5h://` or `socks5://`)
+/// over TCP, Unix, or Linux `AF_VSOCK`.
 fn through_socks5(
     other: &Upstream,
-    destination: &Destination,
     resolved: Option<IpAddr>,
-    settings: &Settings,
-    stopping: &AtomicBool,
-) -> io::Result<TcpStream> {
-    let reached = dial_upstream(other, settings, stopping)?;
-    let deadline = Instant::now() + settings.connect_limit;
-    socks::connect_upstream(
+    context: &DialContext<'_>,
+) -> io::Result<Dialed> {
+    let reached = dial_upstream(other, context)?;
+    let deadline = Instant::now() + context.connect_limit;
+    let leftover = socks::connect_upstream(
         &reached,
-        destination,
+        context.request.destination,
         resolved,
         other.credentials.as_ref(),
         deadline,
     )?;
-    Ok(reached)
+    Ok(Dialed::new(reached).prepend_to_client(leftover))
 }
 
 /// Checks that an upstream HTTP proxy's `CONNECT` response has an HTTP/1.0 or
