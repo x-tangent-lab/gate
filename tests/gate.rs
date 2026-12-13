@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gate::{
-    Credentials, Decision, Destination, EndReason, Event, Gate, Overrides, Protocol, Proxy,
-    Refusal, Report, Rule, Server, ServerEvent, Upstream,
+    Credentials, Decision, Destination, DialContext, Dialed, Dialer, DirectDialer, EndReason,
+    Event, Gate, Overrides, Policy, PortSpec, Protocol, Proxy, Refusal, Report, Request, Rule,
+    Server, ServerEvent, Upstream, UpstreamScheme,
 };
 
 /// Longer than anything here takes, so that a failure is not a hang.
@@ -1240,4 +1241,441 @@ fn server_builder_isolates_panics_in_decide_and_report_callbacks() {
     assert_eq!(stats.active, 0);
     assert_eq!(stats.accepted, 3);
     assert_eq!(stats.joined, 2);
+}
+
+#[test]
+fn authenticates_http_and_socks5_clients_and_propagates_identity() {
+    let (port, _) = destination(shout);
+    let (page_port, page_heard) = destination(|mut conn| {
+        let mut buf = Vec::new();
+        let mut b = [0u8];
+        while !buf.ends_with(b"\r\n\r\n") {
+            conn.read_exact(&mut b).unwrap();
+            buf.push(b[0]);
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        String::from_utf8(buf).unwrap()
+    });
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    let gate = Server::new(proxy(&[("127.0.0.1", port), ("127.0.0.1", page_port)]))
+        .authenticator_fn(|user, pass| match (user, pass) {
+            ("alice", "secret") => Some("tenant:alice".into()),
+            ("bob", "pw") => Some("tenant:bob".into()),
+            _ => None,
+        })
+        .decide(move |req| {
+            // Only `tenant:alice` may reach `port`; `tenant:bob` is denied.
+            if req.destination.port() == port && req.identity != Some("tenant:alice") {
+                Decision::Refuse(Refusal::Denied)
+            } else {
+                Decision::Defer
+            }
+        })
+        .on_report(move |r| {
+            let _ = rep_tx.send(r);
+        })
+        .serve(listener)
+        .unwrap();
+
+    let case = Case {
+        address,
+        reports: Mutex::new(rep_rx),
+        gate,
+    };
+
+    // 1. HTTP CONNECT without credentials -> 407 with Proxy-Authenticate header.
+    let mut client = case.connect();
+    write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+    let head = read_all(&client);
+    assert!(head.starts_with("HTTP/1.1 407 "), "{head}");
+    assert!(
+        head.contains("Proxy-Authenticate: Basic realm=\"gate\"\r\n"),
+        "{head}"
+    );
+    let r = case.report();
+    assert_eq!(r.identity, None);
+    assert!(matches!(r.event, Event::Refused(Refusal::AuthRequired)));
+
+    // 2. HTTP CONNECT with bad credentials -> 407.
+    let (_c, st) = case.request(&format!(
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6d3Jvbmc=\r\n\r\n"
+    ));
+    assert_eq!(st, 407);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::AuthRequired)
+    ));
+
+    // 3. HTTP CONNECT as `bob` -> authenticated, then denied by per-identity policy -> 403.
+    let (_c, st) = case.request(&format!(
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nProxy-Authorization: Basic Ym9iOnB3\r\n\r\n"
+    ));
+    assert_eq!(st, 403);
+    let r = case.report();
+    assert_eq!(r.identity.as_deref(), Some("tenant:bob"));
+    assert!(matches!(r.event, Event::Refused(Refusal::Denied)));
+
+    // 4. Plain HTTP as `alice` -> 200, Proxy-Authorization stripped before origin server!
+    let mut client = case.connect();
+    write!(
+        client,
+        "GET http://127.0.0.1:{page_port}/hi HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n"
+    )
+    .unwrap();
+    assert!(read_all(&client).ends_with("\r\n\r\nok"));
+    drop(client);
+    let origin_req = page_heard.recv_timeout(PATIENCE).unwrap();
+    assert!(!origin_req.to_ascii_lowercase().contains("authorization"));
+    let allowed = case.report();
+    assert_eq!(allowed.identity.as_deref(), Some("tenant:alice"));
+    assert!(matches!(allowed.event, Event::Allowed { .. }));
+    let ended = case.report();
+    assert_eq!(ended.identity.as_deref(), Some("tenant:alice"));
+    assert!(matches!(ended.event, Event::Ended { .. }));
+
+    // 5. SOCKS 5 offering only no-auth (0x00) -> [5, 0xff] and AuthRequired.
+    let (_c, way, rest) = socks(&case, &[0], &[]);
+    assert_eq!(way, [5, 0xff]);
+    assert!(rest.is_empty());
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::AuthRequired)
+    ));
+
+    // 6. SOCKS 5 RFC 1929 wrong password -> [5, 2], [1, 1], close.
+    let mut client = case.connect();
+    client.write_all(&[5, 1, 2]).unwrap();
+    let mut chosen = [0u8; 2];
+    client.read_exact(&mut chosen).unwrap();
+    assert_eq!(chosen, [5, 2]);
+    client
+        .write_all(&[1, 5, b'a', b'l', b'i', b'c', b'e', 1, b'x'])
+        .unwrap();
+    let mut auth_ans = [0u8; 2];
+    client.read_exact(&mut auth_ans).unwrap();
+    assert_eq!(auth_ans, [1, 1]);
+    assert_eq!(read_all(&client), "");
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::AuthRequired)
+    ));
+
+    // 7. SOCKS 5 RFC 1929 valid credentials -> tunnel + identity on reports.
+    let mut client = case.connect();
+    client.write_all(&[5, 2, 0, 2]).unwrap();
+    client.read_exact(&mut chosen).unwrap();
+    assert_eq!(chosen, [5, 2]);
+    client
+        .write_all(&[
+            1, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'e', b'c', b'r', b'e', b't',
+        ])
+        .unwrap();
+    client.read_exact(&mut auth_ans).unwrap();
+    assert_eq!(auth_ans, [1, 0]);
+    client
+        .write_all(&socks_request(1, "127.0.0.1", port))
+        .unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[..2], [5, 0]);
+    client.write_all(b"hi").unwrap();
+    assert_eq!(read_as_many(&client, "HI"), "HI");
+    drop(client);
+    let allowed = case.report();
+    assert_eq!(allowed.identity.as_deref(), Some("tenant:alice"));
+    assert!(matches!(allowed.event, Event::Allowed { .. }));
+    let ended = case.report();
+    assert_eq!(ended.identity.as_deref(), Some("tenant:alice"));
+    assert!(matches!(ended.event, Event::Ended { .. }));
+}
+
+#[test]
+fn policy_trait_checks_resolved_ips_and_routes_per_connection() {
+    let (via_upstream_port, _) = destination(shout);
+    let (direct_port, _) = destination(shout);
+    let (local_ok_port, _) = destination(shout);
+    let (local_veto_port, _) = destination(shout);
+
+    // Outer proxy only allows `via_upstream_port`.
+    let outer = Case::new(&[("127.0.0.1", via_upstream_port)]);
+    let outer_upstream = Upstream::http(Destination::try_from(outer.address).unwrap());
+
+    struct RoutingPolicy {
+        via_upstream_port: u16,
+        direct_port: u16,
+        local_ok_port: u16,
+        local_veto_port: u16,
+        upstream: Upstream,
+    }
+
+    impl Policy for RoutingPolicy {
+        fn decide(&self, req: &Request<'_>) -> Decision {
+            let port = req.destination.port();
+            if port == self.via_upstream_port {
+                Decision::AllowWith(Overrides::new().through(Some(self.upstream.clone())))
+            } else if port == self.direct_port {
+                // Force direct connection, bypassing Proxy::through!
+                Decision::AllowWith(
+                    Overrides::new()
+                        .through(None)
+                        .source(Some("127.0.0.1".parse().unwrap())),
+                )
+            } else {
+                Decision::Defer
+            }
+        }
+
+        fn check_resolved(&self, req: &Request<'_>, _ip: IpAddr) -> Option<bool> {
+            let port = req.destination.port();
+            if port == self.local_ok_port {
+                Some(true)
+            } else if port == self.local_veto_port {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    // Default `through` points to a dead port to prove `Overrides::through(None)` bypasses it.
+    let dead_upstream = Upstream::http(Destination::new("127.0.0.1", 1).unwrap());
+    let gate = Server::new(
+        Proxy::new()
+            .allow([
+                Rule::name("localhost", local_ok_port).unwrap(),
+                Rule::name("localhost", local_veto_port).unwrap(),
+                Rule::ip("127.0.0.1".parse().unwrap(), local_veto_port),
+            ])
+            .request_limit(PATIENCE)
+            .connect_limit(PATIENCE),
+    )
+    .policy(RoutingPolicy {
+        via_upstream_port,
+        direct_port,
+        local_ok_port,
+        local_veto_port,
+        upstream: outer_upstream,
+    })
+    .on_report(move |r| {
+        let _ = rep_tx.send(r);
+    })
+    .serve(listener)
+    .unwrap();
+    let case = Case {
+        address,
+        reports: Mutex::new(rep_rx),
+        gate,
+    };
+
+    // 1. Dynamic route via `Overrides::through(Some(outer))`.
+    let mut c = case.open(via_upstream_port);
+    c.write_all(b"up").unwrap();
+    assert_eq!(read_as_many(&c, "UP"), "UP");
+    assert!(matches!(outer.report().event, Event::Allowed { .. }));
+    drop(c);
+    assert!(matches!(
+        case.report().event,
+        Event::Allowed { resolved: None, .. }
+    ));
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+
+    // 2. `check_resolved` returns `Some(true)` -> allows `localhost` even without IP allow rule.
+    let (mut c, st) = case.ask("localhost", local_ok_port);
+    assert_eq!(st, 200);
+    c.write_all(b"ok").unwrap();
+    assert_eq!(read_as_many(&c, "OK"), "OK");
+    drop(c);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+
+    // 3. `check_resolved` returns `Some(false)` -> vetoes resolved IP with `Refusal::Denied`.
+    let (_c, st) = case.ask("localhost", local_veto_port);
+    assert_eq!(st, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Denied)
+    ));
+
+    // 4. `Overrides::through(None)` bypasses a broken default `Proxy::through`.
+    let listener2 = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let gate2 = Server::new(proxy(&[]).through(dead_upstream))
+        .decide(move |req| {
+            if req.destination.port() == direct_port {
+                Decision::AllowWith(Overrides::new().through(None))
+            } else {
+                Decision::Defer
+            }
+        })
+        .on_report(move |r| {
+            let _ = tx2.send(r);
+        })
+        .serve(listener2)
+        .unwrap();
+    let case2 = Case {
+        address: addr2,
+        reports: Mutex::new(rx2),
+        gate: gate2,
+    };
+    let mut c = case2.open(direct_port);
+    c.write_all(b"dir").unwrap();
+    assert_eq!(read_as_many(&c, "DIR"), "DIR");
+}
+
+#[test]
+fn custom_dialer_routes_destination_to_unix_stream_and_enforces_port_ranges() {
+    let sock_path =
+        std::env::temp_dir().join(format!("gate-custom-dialer-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_server = UnixListener::bind(&sock_path).unwrap();
+    thread::spawn(move || {
+        if let Ok((mut conn, _)) = unix_server.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = conn.read(&mut buf) {
+                let _ = conn.write_all(&buf[..n].to_ascii_uppercase());
+            }
+        }
+    });
+
+    struct HybridDialer {
+        unix_path: std::path::PathBuf,
+    }
+
+    impl Dialer for HybridDialer {
+        fn dial(&self, context: &DialContext<'_>) -> Result<Dialed, Refusal> {
+            if context.request.destination.host() == "unix-svc.internal" {
+                let stream = UnixStream::connect(&self.unix_path).map_err(Refusal::Unreachable)?;
+                return Ok(Dialed::new(stream));
+            }
+            DirectDialer.dial(context)
+        }
+    }
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let gate = Server::new(
+        Proxy::new()
+            .allow([Rule::name("unix-svc.internal", PortSpec::range(8000, 8010).unwrap()).unwrap()])
+            .deny([Rule::name("unix-svc.internal", 8005).unwrap()])
+            .request_limit(PATIENCE)
+            .connect_limit(PATIENCE),
+    )
+    .dialer(HybridDialer {
+        unix_path: sock_path.clone(),
+    })
+    .on_report(move |r| {
+        let _ = tx.send(r);
+    })
+    .serve(listener)
+    .unwrap();
+    let case = Case {
+        address,
+        reports: Mutex::new(rx),
+        gate,
+    };
+
+    // Out-of-range port refused as NotListed; denied port in range refused as Denied.
+    assert_eq!(case.ask("unix-svc.internal", 7999).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::NotListed)
+    ));
+    assert_eq!(case.ask("unix-svc.internal", 8005).1, 403);
+    assert!(matches!(
+        case.report().event,
+        Event::Refused(Refusal::Denied)
+    ));
+
+    // Port inside range dialed via custom Dialer -> UnixStream!
+    let (mut client, st) = case.ask("unix-svc.internal", 8003);
+    assert_eq!(st, 200);
+    client.write_all(b"unix").unwrap();
+    assert_eq!(read_as_many(&client, "UNIX"), "UNIX");
+    drop(client);
+    assert!(matches!(
+        case.report().event,
+        Event::Allowed { resolved: None, .. }
+    ));
+    assert!(matches!(
+        case.report().event,
+        Event::Ended {
+            sent: 4,
+            received: 4,
+            ..
+        }
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn forwards_through_unix_http_and_socks5h_upstreams_preserving_server_banner() {
+    // 1. Mock Unix HTTP upstream sending `200` + server-first banner in one write
+    //    (verifies `Buffered` + `wire::Connection::prepend_to_client` over Unix!).
+    let mock_path =
+        std::env::temp_dir().join(format!("gate-unix-up-http-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&mock_path);
+    let mock_listener = UnixListener::bind(&mock_path).unwrap();
+    thread::spawn(move || {
+        if let Ok((mut conn, _)) = mock_listener.accept() {
+            let mut req = Vec::new();
+            let mut b = [0u8];
+            while !req.ends_with(b"\r\n\r\n") {
+                if conn.read_exact(&mut b).is_err() {
+                    return;
+                }
+                req.push(b[0]);
+            }
+            let _ =
+                conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nSSH-2.0-banner\r\n");
+        }
+    });
+
+    let inner_http = Case::start(
+        LOOPBACK,
+        Proxy::new()
+            .allow(["example.com:22".parse().unwrap()])
+            .through(Upstream::unix(UpstreamScheme::Http, &mock_path).unwrap())
+            .request_limit(PATIENCE)
+            .connect_limit(PATIENCE),
+    );
+    let (client, st) = inner_http.ask("example.com", 22);
+    assert_eq!(st, 200);
+    assert_eq!(read_all(&client), "SSH-2.0-banner\r\n");
+    drop(inner_http);
+    let _ = std::fs::remove_file(&mock_path);
+
+    // 2. Real outer `Gate` on a Unix socket, inner `Gate` forwarding via `socks5h+unix://`
+    //    with RFC 1929 auth to the outer `Gate`!
+    let (dst_port, _) = destination(shout);
+    let outer_path =
+        std::env::temp_dir().join(format!("gate-unix-up-socks-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&outer_path);
+    let outer_listener = UnixListener::bind(&outer_path).unwrap();
+    let _outer_gate = Server::new(proxy(&[("127.0.0.1", dst_port)]))
+        .authenticator_fn(|u, p| (u == "relay" && p == "pass").then(|| u.to_owned()))
+        .serve(outer_listener)
+        .unwrap();
+
+    let upstream: Upstream = format!("socks5h+unix://relay:pass@{}", outer_path.display())
+        .parse()
+        .unwrap();
+    let inner_socks = Case::start(
+        LOOPBACK,
+        proxy(&[("127.0.0.1", dst_port)]).through(upstream),
+    );
+    let mut client = inner_socks.open(dst_port);
+    client.write_all(b"via-unix-socks").unwrap();
+    assert_eq!(read_as_many(&client, "VIA-UNIX-SOCKS"), "VIA-UNIX-SOCKS");
+    drop(client);
+    drop(inner_socks);
+    drop(_outer_gate);
+    let _ = std::fs::remove_file(&outer_path);
 }

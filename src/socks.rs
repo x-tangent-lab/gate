@@ -1,22 +1,28 @@
-//! The SOCKS that a proxy speaks with its client, in its version 5 (RFC
-//! 1928): reading the request to connect to a destination, and answering
-//! it.
+//! The SOCKS that a proxy speaks with its client (RFC 1928, plus optional
+//! RFC 1929 username/password authentication) and with an upstream SOCKS 5
+//! proxy over any stream transport (TCP, Unix domain socket, or Linux
+//! `AF_VSOCK`).
 
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
 use crate::proxy::{Buffered, ClientStream};
 use crate::text::name;
-use crate::{Credentials, Destination, Refusal};
+use crate::{Authenticator, Credentials, Destination, Refusal};
 
 /// The first byte of everything that either side writes, which is also
 /// what tells a connection of SOCKS from one of HTTP.
 pub(crate) const VERSION: u8 = 5;
 
-/// The way to say who the client is that asks for nothing: the one way
-/// that this proxy takes.
+/// No authentication required (RFC 1928 §3).
 const NOBODY: u8 = 0;
+
+/// Username/password authentication (RFC 1929).
+const USERPASS: u8 = 2;
+
+/// RFC 1929 subnegotiation version.
+const USERPASS_VERSION: u8 = 1;
 
 /// The answer to a client that offers no way this proxy takes.
 const NO_WAY: u8 = 0xff;
@@ -29,74 +35,153 @@ const CONNECT: u8 = 1;
 pub(crate) struct ReadError {
     pub refusal: Refusal,
     /// `true` when the client has already been answered (for example with
-    /// `[5, 0xff]` for no acceptable authentication method) and must be closed
-    /// without sending a second reply.
+    /// `[5, 0xff]` or `[1, 1]`) and must be closed without sending a second
+    /// reply.
     pub answered: bool,
+    /// Authenticated identity if RFC 1929 succeeded before a later failure.
+    pub identity: Option<String>,
 }
 
-/// Reads what a client opens its connection with, up to `deadline`: the
-/// ways it offers to say who it is, then its request. Returns the
-/// destination it asks to connect to.
+/// Reads what a client opens its connection with, up to `deadline`: method
+/// negotiation, optional RFC 1929 username/password authentication, and its
+/// `CONNECT` request. Returns `(destination, identity)`.
 ///
 /// Any trailing bytes already read stay inside `client` so they can be
 /// prepended when joining the connection.
 pub(crate) fn read<S: ClientStream>(
     client: &mut Buffered<S>,
+    authenticator: Option<&dyn Authenticator>,
     deadline: Instant,
-) -> Result<Destination, ReadError> {
-    let unreadable = || ReadError {
+) -> Result<(Destination, Option<String>), ReadError> {
+    let unreadable = |identity: Option<String>| ReadError {
         refusal: Refusal::Unreadable,
         answered: false,
+        identity,
     };
 
-    let [version, offered] = array(client, deadline)?;
+    let [version, offered] = array(client, deadline, None)?;
     let mut ways = vec![0; offered.into()];
     client
         .take_exact(&mut ways, deadline)
-        .ok_or_else(unreadable)?;
-    let way = if version == VERSION && ways.contains(&NOBODY) {
+        .ok_or_else(|| unreadable(None))?;
+
+    let required = if authenticator.is_some() {
+        USERPASS
+    } else {
         NOBODY
+    };
+    let way = if version == VERSION && ways.contains(&required) {
+        required
     } else {
         NO_WAY
     };
     client
         .write_all(&[VERSION, way])
-        .map_err(|_| unreadable())?;
-    if version != VERSION || way == NO_WAY {
+        .map_err(|_| unreadable(None))?;
+    if version != VERSION {
         return Err(ReadError {
             refusal: Refusal::Unreadable,
             answered: true,
+            identity: None,
+        });
+    }
+    if way == NO_WAY {
+        let refusal = if authenticator.is_some() {
+            Refusal::AuthRequired
+        } else {
+            Refusal::Unreadable
+        };
+        return Err(ReadError {
+            refusal,
+            answered: true,
+            identity: None,
         });
     }
 
-    let [version, asked, _reserved, kind] = array(client, deadline)?;
+    let identity = if let Some(auth) = authenticator {
+        Some(authenticate_client(client, auth, deadline)?)
+    } else {
+        None
+    };
+
+    let [version, asked, _reserved, kind] = array(client, deadline, identity.clone())?;
     let host = match kind {
-        1 => Ipv4Addr::from(array::<4, _>(client, deadline)?).to_string(),
-        4 => Ipv6Addr::from(array::<16, _>(client, deadline)?).to_string(),
+        1 => Ipv4Addr::from(array::<4, _>(client, deadline, identity.clone())?).to_string(),
+        4 => Ipv6Addr::from(array::<16, _>(client, deadline, identity.clone())?).to_string(),
         3 => {
-            let [length] = array(client, deadline)?;
+            let [length] = array(client, deadline, identity.clone())?;
             let mut written = vec![0; length.into()];
             client
                 .take_exact(&mut written, deadline)
-                .ok_or_else(unreadable)?;
-            let written = String::from_utf8(written).map_err(|_| unreadable())?;
-            name(&written).ok_or_else(unreadable)?
+                .ok_or_else(|| unreadable(identity.clone()))?;
+            let written = String::from_utf8(written).map_err(|_| unreadable(identity.clone()))?;
+            name(&written).ok_or_else(|| unreadable(identity.clone()))?
         }
-        _ => return Err(unreadable()),
+        _ => return Err(unreadable(identity)),
     };
-    let port = u16::from_be_bytes(array(client, deadline)?);
+    let port = u16::from_be_bytes(array(client, deadline, identity.clone())?);
     // The limit was for the request only.
-    client.clear_read_timeout().map_err(|_| unreadable())?;
+    client
+        .clear_read_timeout()
+        .map_err(|_| unreadable(identity.clone()))?;
     if version != VERSION || port == 0 {
-        return Err(unreadable());
+        return Err(unreadable(identity));
     }
     if asked != CONNECT {
         return Err(ReadError {
             refusal: Refusal::NotATunnel,
             answered: false,
+            identity,
         });
     }
-    Ok(Destination { host, port })
+    Ok((Destination { host, port }, identity))
+}
+
+/// Runs RFC 1929 username/password subnegotiation with a SOCKS 5 client.
+fn authenticate_client<S: ClientStream>(
+    client: &mut Buffered<S>,
+    authenticator: &dyn Authenticator,
+    deadline: Instant,
+) -> Result<String, ReadError> {
+    let unreadable = || ReadError {
+        refusal: Refusal::Unreadable,
+        answered: true,
+        identity: None,
+    };
+    let [ver, ulen] = array(client, deadline, None).map_err(|_| unreadable())?;
+    if ver != USERPASS_VERSION {
+        let _ = client.write_all(&[USERPASS_VERSION, 1]);
+        return Err(unreadable());
+    }
+    let mut user = vec![0u8; usize::from(ulen)];
+    client
+        .take_exact(&mut user, deadline)
+        .ok_or_else(unreadable)?;
+    let [plen] = array(client, deadline, None).map_err(|_| unreadable())?;
+    let mut pass = vec![0u8; usize::from(plen)];
+    client
+        .take_exact(&mut pass, deadline)
+        .ok_or_else(unreadable)?;
+    let (Ok(username), Ok(password)) = (String::from_utf8(user), String::from_utf8(pass)) else {
+        let _ = client.write_all(&[USERPASS_VERSION, 1]);
+        return Err(unreadable());
+    };
+    match authenticator.authenticate(&username, &password) {
+        Some(identity) => {
+            client
+                .write_all(&[USERPASS_VERSION, 0])
+                .map_err(|_| unreadable())?;
+            Ok(identity)
+        }
+        None => {
+            let _ = client.write_all(&[USERPASS_VERSION, 1]);
+            Err(ReadError {
+                refusal: Refusal::AuthRequired,
+                answered: true,
+                identity: None,
+            })
+        }
+    }
 }
 
 /// Answers a request: the way to its destination is open, or why it is not.
@@ -106,7 +191,7 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
         // A failure that the protocol has no word for.
         Some(Refusal::Unreadable) => 1,
         // Not allowed by the rules.
-        Some(Refusal::NotListed | Refusal::Denied | Refusal::Local) => 2,
+        Some(Refusal::AuthRequired | Refusal::NotListed | Refusal::Denied | Refusal::Local) => 2,
         // The host cannot be reached.
         Some(Refusal::Unreachable(_)) => 4,
         // What was asked for is not supported.
@@ -124,16 +209,16 @@ pub(crate) fn answer<S: ClientStream>(client: &mut Buffered<S>, refusal: Option<
 ///
 /// When `resolved` is `Some(ip)`, connects to that IP (`socks5://`); when
 /// `None`, sends domain names to the upstream proxy for remote resolution
-/// (`socks5h://`).
-pub(crate) fn connect_upstream(
-    mut upstream: &TcpStream,
+/// (`socks5h://`). Returns any trailing bytes already read past the upstream
+/// reply (such as a server-first banner).
+pub(crate) fn connect_upstream<S: ClientStream>(
+    upstream: S,
     target: &Destination,
     resolved: Option<IpAddr>,
     credentials: Option<&Credentials>,
     deadline: Instant,
-) -> io::Result<()> {
-    const USERPASS: u8 = 2;
-
+) -> io::Result<Vec<u8>> {
+    let mut upstream = Buffered::new(upstream);
     if let Some(creds) = credentials {
         if creds.username.len() > 255 || creds.password.len() > 255 {
             return Err(io::Error::new(
@@ -147,7 +232,7 @@ pub(crate) fn connect_upstream(
     }
 
     let mut chosen = [0u8; 2];
-    read_exact_deadline(upstream, &mut chosen, deadline)?;
+    upstream.take_exact_io(&mut chosen, deadline)?;
     if chosen[0] != VERSION {
         return Err(io::Error::other(
             "the proxy it goes out through did not speak SOCKS 5",
@@ -162,14 +247,14 @@ pub(crate) fn connect_upstream(
                 ));
             };
             let mut auth = Vec::with_capacity(3 + creds.username.len() + creds.password.len());
-            auth.push(1); // RFC 1929 subnegotiation version
+            auth.push(USERPASS_VERSION);
             auth.push(creds.username.len() as u8);
             auth.extend_from_slice(creds.username.as_bytes());
             auth.push(creds.password.len() as u8);
             auth.extend_from_slice(creds.password.as_bytes());
             upstream.write_all(&auth)?;
             let mut status = [0u8; 2];
-            read_exact_deadline(upstream, &mut status, deadline)?;
+            upstream.take_exact_io(&mut status, deadline)?;
             if status[1] != 0 {
                 return Err(io::Error::other(
                     "the proxy it goes out through refused authentication",
@@ -211,7 +296,7 @@ pub(crate) fn connect_upstream(
     upstream.write_all(&req)?;
 
     let mut head = [0u8; 4];
-    read_exact_deadline(upstream, &mut head, deadline)?;
+    upstream.take_exact_io(&mut head, deadline)?;
     if head[0] != VERSION {
         return Err(io::Error::other(
             "the proxy it goes out through sent an invalid SOCKS 5 reply",
@@ -226,17 +311,17 @@ pub(crate) fn connect_upstream(
     match head[3] {
         1 => {
             let mut skip = [0u8; 6];
-            read_exact_deadline(upstream, &mut skip, deadline)?;
+            upstream.take_exact_io(&mut skip, deadline)?;
         }
         4 => {
             let mut skip = [0u8; 18];
-            read_exact_deadline(upstream, &mut skip, deadline)?;
+            upstream.take_exact_io(&mut skip, deadline)?;
         }
         3 => {
             let mut len = [0u8; 1];
-            read_exact_deadline(upstream, &mut len, deadline)?;
+            upstream.take_exact_io(&mut len, deadline)?;
             let mut skip = vec![0u8; usize::from(len[0]) + 2];
-            read_exact_deadline(upstream, &mut skip, deadline)?;
+            upstream.take_exact_io(&mut skip, deadline)?;
         }
         _ => {
             return Err(io::Error::other(
@@ -244,51 +329,21 @@ pub(crate) fn connect_upstream(
             ));
         }
     }
-    upstream.set_read_timeout(None)?;
-    Ok(())
-}
-
-fn read_exact_deadline(
-    mut stream: &TcpStream,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut read = 0;
-    while read < buf.len() {
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "the proxy it goes out through said nothing",
-            ));
-        };
-        stream.set_read_timeout(Some(left))?;
-        match stream.read(&mut buf[read..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "the proxy it goes out through closed the connection",
-                ));
-            }
-            Ok(n) => read += n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
+    upstream.clear_read_timeout()?;
+    Ok(upstream.into_leftover())
 }
 
 /// Reads exactly as many bytes as an array holds.
 fn array<const N: usize, S: ClientStream>(
     client: &mut Buffered<S>,
     deadline: Instant,
+    identity: Option<String>,
 ) -> Result<[u8; N], ReadError> {
     let mut bytes = [0; N];
     client.take_exact(&mut bytes, deadline).ok_or(ReadError {
         refusal: Refusal::Unreadable,
         answered: false,
+        identity,
     })?;
     Ok(bytes)
 }

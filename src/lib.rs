@@ -12,17 +12,19 @@ mod write;
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
-use std::os::unix::net::UnixListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use wire::Serving;
-use wire::vsock::VsockListener;
+use wire::vsock::{VsockListener, VsockStream};
 
-pub use text::{InvalidCredentials, NotADestination, NotARule, NotAnUpstream};
+pub use allow::{RuleSet, Verdict, is_local};
+pub use text::{InvalidCredentials, NotADestination, NotAPortSpec, NotARule, NotAnUpstream};
 pub use wire::EndReason;
 pub use wire::Keepalive;
 pub use wire::Stats;
@@ -80,9 +82,87 @@ impl Destination {
     }
 }
 
-/// The port of a [`Rule`] that stands for every port (`*` as text). No
-/// connection is ever asked for with it.
+/// The port value that stands for every port (`*` as text) when converting a
+/// `u16` into a [`PortSpec`]. No connection is ever asked for with port `0`.
 pub const EVERY_PORT: u16 = 0;
+
+/// Validated port specification for a [`Rule`]: a single port (`443`), an
+/// inclusive port range (`8000-8999`), or every port (`*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PortSpec(PortKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PortKind {
+    Any,
+    Single(u16),
+    Range(u16, u16),
+}
+
+impl PortSpec {
+    /// Matches every port (`1..=65535`, written `*`).
+    pub const ANY: PortSpec = PortSpec(PortKind::Any);
+
+    /// Matches a single port (`1..=65535`), returning `None` for port `0`.
+    pub const fn single(port: u16) -> Option<PortSpec> {
+        if port == 0 {
+            None
+        } else {
+            Some(PortSpec(PortKind::Single(port)))
+        }
+    }
+
+    /// Matches an inclusive port range (`1 <= start <= end <= 65535`),
+    /// returning `None` if `start == 0` or `start > end`. A single-element
+    /// range (`start == end`) canonicalizes to a single port.
+    pub const fn range(start: u16, end: u16) -> Option<PortSpec> {
+        if start == 0 || start > end {
+            None
+        } else if start == end {
+            Some(PortSpec(PortKind::Single(start)))
+        } else {
+            Some(PortSpec(PortKind::Range(start, end)))
+        }
+    }
+
+    /// Whether `port` (`1..=65535`) satisfies this specification.
+    pub const fn matches(self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        match self.0 {
+            PortKind::Any => true,
+            PortKind::Single(p) => p == port,
+            PortKind::Range(lo, hi) => port >= lo && port <= hi,
+        }
+    }
+
+    /// Whether this specification matches every port (`*`).
+    pub const fn is_any(self) -> bool {
+        matches!(self.0, PortKind::Any)
+    }
+
+    /// Returns `None` for `*`, `Some((p, p))` for a single port, or
+    /// `Some((start, end))` for an inclusive port range.
+    pub const fn bounds(self) -> Option<(u16, u16)> {
+        match self.0 {
+            PortKind::Any => None,
+            PortKind::Single(p) => Some((p, p)),
+            PortKind::Range(lo, hi) => Some((lo, hi)),
+        }
+    }
+}
+
+/// Converts a `u16` port into a [`PortSpec`]: [`EVERY_PORT`] (`0`) maps to
+/// [`PortSpec::ANY`], and `1..=65535` maps to a single port.
+impl From<u16> for PortSpec {
+    fn from(port: u16) -> PortSpec {
+        if port == EVERY_PORT {
+            PortSpec::ANY
+        } else {
+            PortSpec(PortKind::Single(port))
+        }
+    }
+}
 
 /// What host, IP, CIDR subnet, or wildcard a [`Rule`] matches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -104,33 +184,34 @@ pub enum Target {
 
 /// A validated entry in a [`Proxy`]'s `allow` or `deny` list.
 ///
-/// As text: `example.com:443`, `*.example.com:*`, `192.0.2.7:80`,
-/// `[2001:db8::7]:443`, `10.0.0.0/8:443`, `[fc00::/7]:*`, `*:443`, or `*:*`.
-/// Malformed patterns are rejected at parse or construction time.
+/// As text: `example.com:443`, `example.com:8000-8999`, `*.example.com:*`,
+/// `192.0.2.7:80`, `[2001:db8::7]:443`, `10.0.0.0/8:443`, `[fc00::/7]:*`,
+/// `*:443`, or `*:*`. Malformed patterns are rejected at parse or construction
+/// time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 pub struct Rule {
     pub(crate) target: Target,
-    /// Specific port (`1..=65535`), or [`EVERY_PORT`] (`0`, written `*`).
-    pub(crate) port: u16,
+    pub(crate) port: PortSpec,
 }
 
 impl Rule {
-    /// Matches every domain name and every non-local IP address (`*:port` or
-    /// `*:*` when `port == EVERY_PORT`). In `deny`, matches every host
-    /// including local addresses.
-    pub fn any(port: u16) -> Rule {
+    /// Matches every domain name and every non-local IP address (`*:port`,
+    /// `*:start-end`, or `*:*`). In `deny`, matches every host including local
+    /// addresses.
+    pub fn any(port: impl Into<PortSpec>) -> Rule {
         Rule {
             target: Target::Any,
-            port,
+            port: port.into(),
         }
     }
 
     /// Matches an exact domain name (case-insensitive, trailing dot stripped)
-    /// on `port` (or every port when `port == EVERY_PORT`). Rejects IP
-    /// addresses and malformed names; use [`Rule::ip`] for IP addresses.
-    pub fn name(host: &str, port: u16) -> Result<Rule, NotARule> {
+    /// on `port`. Rejects IP addresses and malformed names; use [`Rule::ip`]
+    /// for IP addresses.
+    pub fn name(host: &str, port: impl Into<PortSpec>) -> Result<Rule, NotARule> {
+        let port = port.into();
         let bad = || NotARule(format!("{host}:{port}"));
         let cleaned = text::name(host).ok_or_else(bad)?;
         if cleaned.parse::<Ipv4Addr>().is_ok() {
@@ -144,7 +225,8 @@ impl Rule {
 
     /// Matches every domain name strictly under `domain` (`*.domain:port`,
     /// where `domain` is written without the leading `*.`).
-    pub fn subdomain(domain: &str, port: u16) -> Result<Rule, NotARule> {
+    pub fn subdomain(domain: &str, port: impl Into<PortSpec>) -> Result<Rule, NotARule> {
+        let port = port.into();
         let bad = || NotARule(format!("*.{domain}:{port}"));
         let cleaned = text::name(domain).ok_or_else(bad)?;
         if cleaned.parse::<Ipv4Addr>().is_ok() {
@@ -157,19 +239,19 @@ impl Rule {
     }
 
     /// Matches a single canonical IP address (including IPv4-mapped IPv6
-    /// canonicalization) on `port` (or every port when `port == EVERY_PORT`).
-    pub fn ip(ip: IpAddr, port: u16) -> Rule {
+    /// canonicalization) on `port`.
+    pub fn ip(ip: IpAddr, port: impl Into<PortSpec>) -> Rule {
         Rule {
             target: Target::Ip(ip.to_canonical()),
-            port,
+            port: port.into(),
         }
     }
 
     /// Matches an IPv4 (`prefix <= 32`) or IPv6 (`prefix <= 128`) CIDR subnet
-    /// on `port` (or every port when `port == EVERY_PORT`). Host bits beyond
-    /// `prefix` are masked to zero and IPv4-mapped IPv6 CIDRs canonicalize to
-    /// IPv4.
-    pub fn cidr(network: IpAddr, prefix: u8, port: u16) -> Result<Rule, NotARule> {
+    /// on `port`. Host bits beyond `prefix` are masked to zero and IPv4-mapped
+    /// IPv6 CIDRs canonicalize to IPv4.
+    pub fn cidr(network: IpAddr, prefix: u8, port: impl Into<PortSpec>) -> Result<Rule, NotARule> {
+        let port = port.into();
         let (network, prefix) = text::mask_cidr(network, prefix)
             .ok_or_else(|| NotARule(format!("{network}/{prefix}:{port}")))?;
         Ok(Rule {
@@ -183,9 +265,8 @@ impl Rule {
         &self.target
     }
 
-    /// The port matched by this rule (`1..=65535`), or [`EVERY_PORT`] (`0`) for
-    /// every port.
-    pub fn port(&self) -> u16 {
+    /// The port specification matched by this rule.
+    pub fn port(&self) -> PortSpec {
         self.port
     }
 }
@@ -204,7 +285,7 @@ impl From<Destination> for Rule {
         };
         Rule {
             target,
-            port: destination.port,
+            port: PortSpec::from(destination.port),
         }
     }
 }
@@ -215,12 +296,24 @@ impl From<Destination> for Rule {
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum UpstreamScheme {
-    /// Upstream HTTP proxy (`http://` or bare `host:port`).
+    /// Upstream HTTP proxy (`http://`, `http+unix://`, `http+vsock://`, or bare `host:port`).
     Http,
-    /// Upstream SOCKS 5 proxy with local DNS resolution (`socks5://`).
+    /// Upstream SOCKS 5 proxy with local DNS resolution (`socks5://`, `socks5+unix://`, `socks5+vsock://`).
     Socks5,
-    /// Upstream SOCKS 5 proxy with remote DNS resolution (`socks5h://`).
+    /// Upstream SOCKS 5 proxy with remote DNS resolution (`socks5h://`, `socks5h+unix://`, `socks5h+vsock://`).
     Socks5h,
+}
+
+/// Transport endpoint of an [`Upstream`] proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UpstreamTarget {
+    /// Concrete TCP host and port (`host:port`).
+    Tcp(Destination),
+    /// Unix domain socket path (`+unix://...`).
+    Unix(PathBuf),
+    /// Concrete Linux `AF_VSOCK` context ID and port (`+vsock://<cid>:<port>`).
+    Vsock(vsock::Addr),
 }
 
 /// Validated username and password credentials for an [`Upstream`] proxy.
@@ -280,47 +373,85 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// Another proxy that a [`Gate`] forwards allowed connections through.
+/// Another proxy that a [`Gate`] forwards allowed connections through, over
+/// TCP, a Unix domain socket, or Linux `AF_VSOCK`.
 ///
-/// As text: `host:port`, `http://[user:pass@]host:port`,
-/// `socks5h://[user:pass@]host:port`, or `socks5://[user:pass@]host:port`.
+/// As text:
+/// - TCP: `host:port`, `http://[user:pass@]host:port`,
+///   `socks5h://[user:pass@]host:port`, `socks5://[user:pass@]host:port`
+/// - Unix: `http+unix://[user:pass@]/path`, `socks5h+unix://[user:pass@]/path`,
+///   `socks5+unix://[user:pass@]/path`
+/// - Linux `AF_VSOCK`: `http+vsock://[user:pass@]<cid>:<port>`,
+///   `socks5h+vsock://[user:pass@]<cid>:<port>`,
+///   `socks5+vsock://[user:pass@]<cid>:<port>`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 pub struct Upstream {
     pub(crate) scheme: UpstreamScheme,
-    pub(crate) destination: Destination,
+    pub(crate) target: UpstreamTarget,
     pub(crate) credentials: Option<Credentials>,
 }
 
 impl Upstream {
-    /// Creates an upstream HTTP proxy (`http://host:port`).
+    /// Creates an upstream TCP HTTP proxy (`http://host:port`).
     pub fn http(destination: Destination) -> Upstream {
         Upstream {
             scheme: UpstreamScheme::Http,
-            destination,
+            target: UpstreamTarget::Tcp(destination),
             credentials: None,
         }
     }
 
-    /// Creates an upstream SOCKS 5 proxy with local DNS resolution
+    /// Creates an upstream TCP SOCKS 5 proxy with local DNS resolution
     /// (`socks5://host:port`).
     pub fn socks5(destination: Destination) -> Upstream {
         Upstream {
             scheme: UpstreamScheme::Socks5,
-            destination,
+            target: UpstreamTarget::Tcp(destination),
             credentials: None,
         }
     }
 
-    /// Creates an upstream SOCKS 5 proxy with remote DNS resolution
+    /// Creates an upstream TCP SOCKS 5 proxy with remote DNS resolution
     /// (`socks5h://host:port`).
     pub fn socks5h(destination: Destination) -> Upstream {
         Upstream {
             scheme: UpstreamScheme::Socks5h,
-            destination,
+            target: UpstreamTarget::Tcp(destination),
             credentials: None,
         }
+    }
+
+    /// Creates an upstream proxy reached over a Unix domain socket
+    /// (`<scheme>+unix://<path>`). Bare relative paths are normalized with a
+    /// leading `./` so text formatting round-trips cleanly.
+    pub fn unix(
+        scheme: UpstreamScheme,
+        path: impl Into<PathBuf>,
+    ) -> Result<Upstream, NotAnUpstream> {
+        let raw = path.into();
+        let display = raw.display().to_string();
+        let path = text::normalize_unix_upstream_path(raw).ok_or(NotAnUpstream(display))?;
+        Ok(Upstream {
+            scheme,
+            target: UpstreamTarget::Unix(path),
+            credentials: None,
+        })
+    }
+
+    /// Creates an upstream proxy reached over Linux `AF_VSOCK`
+    /// (`<scheme>+vsock://<cid>:<port>`). Rejects wildcard CID (`CID_ANY`),
+    /// port `0`, and `PORT_ANY`.
+    pub fn vsock(scheme: UpstreamScheme, addr: vsock::Addr) -> Result<Upstream, NotAnUpstream> {
+        if !text::valid_vsock_upstream(addr) {
+            return Err(NotAnUpstream(addr.to_string()));
+        }
+        Ok(Upstream {
+            scheme,
+            target: UpstreamTarget::Vsock(addr),
+            credentials: None,
+        })
     }
 
     /// Attaches username/password credentials (HTTP Basic or SOCKS 5 RFC 1929)
@@ -335,9 +466,19 @@ impl Upstream {
         self.scheme
     }
 
-    /// The concrete host and port of this upstream proxy.
-    pub fn destination(&self) -> &Destination {
-        &self.destination
+    /// The transport endpoint (TCP, Unix socket, or `AF_VSOCK`) of this
+    /// upstream proxy.
+    pub fn target(&self) -> &UpstreamTarget {
+        &self.target
+    }
+
+    /// The concrete TCP destination when [`target`](Self::target) is
+    /// [`UpstreamTarget::Tcp`], or `None` for Unix and `AF_VSOCK` upstreams.
+    pub fn destination(&self) -> Option<&Destination> {
+        match &self.target {
+            UpstreamTarget::Tcp(dst) => Some(dst),
+            UpstreamTarget::Unix(_) | UpstreamTarget::Vsock(_) => None,
+        }
     }
 
     /// Optional credentials sent to this upstream proxy.
@@ -370,8 +511,7 @@ impl fmt::Display for Protocol {
     }
 }
 
-/// Parsed client proxy request passed to a caller's custom policy hook in
-/// [`Server::decide`] or [`serve_with`].
+/// Parsed client proxy request passed to [`Policy`] and [`Dialer`].
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Request<'a> {
@@ -379,13 +519,16 @@ pub struct Request<'a> {
     pub connection: u64,
     /// Client peer address when available (e.g. TCP or vsock address).
     pub peer: Option<&'a str>,
+    /// Authenticated client identity returned by [`Authenticator`], if any.
+    pub identity: Option<&'a str>,
     /// Proxy protocol spoken by the client.
     pub protocol: Protocol,
     /// Concrete destination the client asked to reach.
     pub destination: &'a Destination,
 }
 
-/// Optional per-connection transport overrides returned by [`Decision::AllowWith`].
+/// Optional per-connection transport and routing overrides returned by
+/// [`Decision::AllowWith`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Overrides {
@@ -397,6 +540,10 @@ pub struct Overrides {
     pub max_bytes: Option<u64>,
     /// Overrides `Proxy::keepalive` for this connection.
     pub keepalive: Option<Keepalive>,
+    /// `Some(source)` overrides `Proxy::source` for this connection (`Some(None)` clears it).
+    pub source: Option<Option<IpAddr>>,
+    /// `Some(through)` overrides `Proxy::through` for this connection (`Some(None)` forces direct dialing).
+    pub through: Option<Option<Upstream>>,
 }
 
 impl Overrides {
@@ -430,22 +577,228 @@ impl Overrides {
         self.keepalive = Some(keepalive);
         self
     }
+
+    /// Overrides [`Proxy::source`] for this connection (`None` clears any
+    /// proxy-level source IP binding).
+    pub fn source(mut self, source: Option<IpAddr>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Overrides [`Proxy::through`] for this connection (`Some(upstream)`
+    /// routes through that upstream; `None` bypasses any proxy-level upstream
+    /// and dials directly).
+    pub fn through(mut self, upstream: Option<Upstream>) -> Self {
+        self.through = Some(upstream);
+        self
+    }
 }
 
-/// Decision returned by a caller's policy callback in [`Server::decide`] or
-/// [`serve_with`].
+/// Decision returned by [`Policy::decide`] or [`Server::decide`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Decision {
     /// Allow the destination using the proxy's default transport limits.
     Allow,
-    /// Allow the destination with per-connection transport overrides.
+    /// Allow the destination with per-connection transport or routing overrides.
     AllowWith(Overrides),
     /// Refuse the connection immediately with this reason.
     Refuse(Refusal),
     /// Fall through to the built-in `allow` and `deny` rule lists on the [`Gate`].
     Defer,
 }
+
+/// Authenticates proxy clients presenting a username and password via HTTP
+/// Basic `Proxy-Authorization` or SOCKS 5 RFC 1929.
+///
+/// Return `Some(identity)` to accept the client (attaching `identity` to
+/// [`Request::identity`] and [`Report::identity`]), or `None` to refuse with
+/// [`Refusal::AuthRequired`].
+pub trait Authenticator: Send + Sync + 'static {
+    fn authenticate(&self, username: &str, password: &str) -> Option<String>;
+}
+
+impl<A: Authenticator + ?Sized> Authenticator for Arc<A> {
+    fn authenticate(&self, username: &str, password: &str) -> Option<String> {
+        (**self).authenticate(username, password)
+    }
+}
+
+struct FnAuthenticator<F>(F);
+
+impl<F> Authenticator for FnAuthenticator<F>
+where
+    F: Fn(&str, &str) -> Option<String> + Send + Sync + 'static,
+{
+    fn authenticate(&self, username: &str, password: &str) -> Option<String> {
+        (self.0)(username, password)
+    }
+}
+
+/// Custom policy evaluated for each parsed client proxy request.
+///
+/// Return [`Decision::Defer`] from [`decide`](Self::decide) to fall back to
+/// the [`Gate`]'s live `allow`/`deny` [`RuleSet`]. Override
+/// [`check_resolved`](Self::check_resolved) to inspect, allow, or veto
+/// individual resolved IP addresses after DNS lookup.
+pub trait Policy: Send + Sync + 'static {
+    /// Decides whether to allow, override, refuse, or defer `request`.
+    fn decide(&self, request: &Request<'_>) -> Decision;
+
+    /// Optional post-DNS check for each resolved IP address before dialing.
+    ///
+    /// Return `None` (the default) to apply the gate's built-in `deny` and
+    /// local-address checks. Return `Some(true)` to explicitly allow `ip`
+    /// (including local addresses), or `Some(false)` to reject `ip` with
+    /// [`Refusal::Denied`].
+    fn check_resolved(&self, _request: &Request<'_>, _ip: IpAddr) -> Option<bool> {
+        None
+    }
+}
+
+impl<P: Policy + ?Sized> Policy for Arc<P> {
+    fn decide(&self, request: &Request<'_>) -> Decision {
+        (**self).decide(request)
+    }
+
+    fn check_resolved(&self, request: &Request<'_>, ip: IpAddr) -> Option<bool> {
+        (**self).check_resolved(request, ip)
+    }
+}
+
+struct FnPolicy<F>(F);
+
+impl<F> Policy for FnPolicy<F>
+where
+    F: Fn(Request<'_>) -> Decision + Send + Sync + 'static,
+{
+    fn decide(&self, request: &Request<'_>) -> Decision {
+        (self.0)(*request)
+    }
+}
+
+/// A dialed outbound stream returned by a [`Dialer`], covering every stream
+/// transport supported by `wire`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Outbound {
+    /// Connected TCP stream.
+    Tcp(TcpStream),
+    /// Connected Unix domain stream socket.
+    Unix(UnixStream),
+    /// Connected Linux `AF_VSOCK` stream socket.
+    Vsock(VsockStream),
+}
+
+impl From<TcpStream> for Outbound {
+    fn from(stream: TcpStream) -> Outbound {
+        Outbound::Tcp(stream)
+    }
+}
+
+impl From<UnixStream> for Outbound {
+    fn from(stream: UnixStream) -> Outbound {
+        Outbound::Unix(stream)
+    }
+}
+
+impl From<VsockStream> for Outbound {
+    fn from(stream: VsockStream) -> Outbound {
+        Outbound::Vsock(stream)
+    }
+}
+
+/// Connected outbound stream and metadata returned by [`Dialer::dial`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Dialed {
+    /// Connected outbound stream to join with the client.
+    pub stream: Outbound,
+    /// Resolved IP address when known locally (reported in [`Event::Allowed`]).
+    pub resolved: Option<IpAddr>,
+    /// Leading bytes already read from the outbound stream past a handshake
+    /// (such as a server-first banner after an upstream proxy reply), sent to
+    /// the client before copying live bytes.
+    pub prepend_to_client: Vec<u8>,
+}
+
+impl Dialed {
+    /// Creates a [`Dialed`] result with no resolved IP and no prepended bytes.
+    pub fn new(stream: impl Into<Outbound>) -> Dialed {
+        Dialed {
+            stream: stream.into(),
+            resolved: None,
+            prepend_to_client: Vec::new(),
+        }
+    }
+
+    /// Attaches the resolved IP address reported in [`Event::Allowed`].
+    pub fn resolved(mut self, ip: IpAddr) -> Self {
+        self.resolved = Some(ip);
+        self
+    }
+
+    /// Attaches leading bytes already read from the outbound stream to send to
+    /// the client first once joined.
+    pub fn prepend_to_client(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.prepend_to_client = bytes.into();
+        self
+    }
+}
+
+/// Context passed to [`Dialer::dial`] for one allowed proxy connection.
+#[non_exhaustive]
+pub struct DialContext<'a> {
+    /// Parsed client request (connection ID, peer, identity, protocol, destination).
+    pub request: &'a Request<'a>,
+    /// Per-address timeout for dialing.
+    pub connect_limit: Duration,
+    /// Effective local IP to bind outbound TCP connections to, after applying
+    /// any [`Overrides::source`].
+    pub source: Option<IpAddr>,
+    /// Effective upstream proxy, after applying any [`Overrides::through`].
+    pub through: Option<&'a Upstream>,
+    /// Whether this request is a plain-HTTP forward-proxy page request.
+    pub plain_http: bool,
+    pub(crate) rules: &'a RuleSet,
+    pub(crate) policy: Option<&'a dyn Policy>,
+    pub(crate) policy_allowed: bool,
+    pub(crate) stopping: &'a AtomicBool,
+}
+
+impl fmt::Debug for DialContext<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DialContext")
+            .field("request", &self.request)
+            .field("connect_limit", &self.connect_limit)
+            .field("source", &self.source)
+            .field("through", &self.through)
+            .field("plain_http", &self.plain_http)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Establishes an outbound stream for an allowed proxy connection.
+///
+/// The default dialer is [`DirectDialer`], which resolves hostnames with
+/// post-DNS `deny` and local-address enforcement, or connects through any
+/// configured TCP, Unix, or `AF_VSOCK` [`Upstream`] proxy.
+pub trait Dialer: Send + Sync + 'static {
+    fn dial(&self, context: &DialContext<'_>) -> Result<Dialed, Refusal>;
+}
+
+impl<D: Dialer + ?Sized> Dialer for Arc<D> {
+    fn dial(&self, context: &DialContext<'_>) -> Result<Dialed, Refusal> {
+        (**self).dial(context)
+    }
+}
+
+/// Default [`Dialer`] that resolves names via the system resolver (enforcing
+/// post-DNS policy, `deny`, and local-address checks) and dials direct TCP or
+/// configured TCP, Unix, and `AF_VSOCK` [`Upstream`] proxies.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectDialer;
 
 /// An HTTP and SOCKS 5 proxy that lets connections through when permitted by
 /// its rules (or custom policy), and refuses the rest.
@@ -621,6 +974,9 @@ pub struct Report {
     /// Client peer address when available (e.g. TCP or vsock address).
     #[cfg_attr(feature = "serde", serde(default))]
     pub peer: Option<String>,
+    /// Authenticated client identity returned by [`Authenticator`], if any.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub identity: Option<String>,
     /// Proxy protocol spoken by the client, when determined.
     #[cfg_attr(feature = "serde", serde(default))]
     pub protocol: Option<Protocol>,
@@ -677,6 +1033,8 @@ pub enum Refusal {
     /// Its request could not be read: it was malformed HTTP or SOCKS 5, it was
     /// too long, or it did not come in time.
     Unreadable,
+    /// Client authentication was required and missing or rejected.
+    AuthRequired,
     /// It named no destination: it asked neither to connect to one, nor
     /// for a page over plain HTTP by the address of the page.
     NotATunnel,
@@ -706,8 +1064,9 @@ pub enum ServerEvent {
     /// The operating system refused to spawn a worker thread for a new
     /// connection.
     WorkerSpawnFailed(io::Error),
-    /// A caller-supplied decision hook panicked while handling `connection`.
-    /// The client socket was closed and its slot was recovered cleanly.
+    /// A caller-supplied hook (authenticator, policy, or dialer) panicked
+    /// while handling `connection`. The client socket was closed and its slot
+    /// was recovered cleanly.
     #[non_exhaustive]
     DecisionPanicked {
         /// Connection number assigned before the panic.
@@ -738,6 +1097,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::Unreadable => formatter.write_str("unreadable request"),
+            Refusal::AuthRequired => formatter.write_str("authentication required"),
             Refusal::NotATunnel => formatter.write_str("not a request for a destination"),
             Refusal::NotListed => formatter.write_str("not listed"),
             Refusal::Denied => formatter.write_str("denied"),
@@ -764,7 +1124,9 @@ fn emit_report(report: Option<&ReportHook>, value: Report) {
 /// Builder for configuring and starting a [`Gate`] on a [`Listener`].
 pub struct Server {
     proxy: Proxy,
-    decide: Option<Arc<proxy::PolicyFn>>,
+    authenticator: Option<Arc<dyn Authenticator>>,
+    policy: Option<Arc<dyn Policy>>,
+    dialer: Option<Arc<dyn Dialer>>,
     report: Option<ReportHook>,
     on_server_event: Option<ServerEventHook>,
 }
@@ -774,7 +1136,9 @@ impl fmt::Debug for Server {
         formatter
             .debug_struct("Server")
             .field("proxy", &self.proxy)
-            .field("has_decide", &self.decide.is_some())
+            .field("has_authenticator", &self.authenticator.is_some())
+            .field("has_policy", &self.policy.is_some())
+            .field("has_custom_dialer", &self.dialer.is_some())
             .field("has_report", &self.report.is_some())
             .field("has_server_event", &self.on_server_event.is_some())
             .finish_non_exhaustive()
@@ -786,20 +1150,49 @@ impl Server {
     pub fn new(proxy: Proxy) -> Server {
         Server {
             proxy,
-            decide: None,
+            authenticator: None,
+            policy: None,
+            dialer: None,
             report: None,
             on_server_event: None,
         }
     }
 
-    /// Registers a custom decision callback invoked for each parsed client
+    /// Requires proxy clients to authenticate via HTTP Basic
+    /// (`407 Proxy Authentication Required`) or SOCKS 5 RFC 1929
+    /// username/password subnegotiation.
+    pub fn authenticator(mut self, authenticator: impl Authenticator) -> Self {
+        self.authenticator = Some(Arc::new(authenticator));
+        self
+    }
+
+    /// Convenience adapter for [`authenticator`](Self::authenticator) taking a
+    /// closure `Fn(&str, &str) -> Option<String>`.
+    pub fn authenticator_fn(
+        self,
+        f: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.authenticator(FnAuthenticator(f))
+    }
+
+    /// Registers a custom [`Policy`] evaluated for each parsed client request
+    /// (and optionally for each resolved IP via [`Policy::check_resolved`]).
+    pub fn policy(mut self, policy: impl Policy) -> Self {
+        self.policy = Some(Arc::new(policy));
+        self
+    }
+
+    /// Registers a custom decision closure invoked for each parsed client
     /// request before falling back to the built-in `allow`/`deny` rules (when
     /// [`Decision::Defer`] is returned).
-    pub fn decide(
-        mut self,
-        decide: impl Fn(Request<'_>) -> Decision + Send + Sync + 'static,
-    ) -> Self {
-        self.decide = Some(Arc::new(decide));
+    pub fn decide(self, decide: impl Fn(Request<'_>) -> Decision + Send + Sync + 'static) -> Self {
+        self.policy(FnPolicy(decide))
+    }
+
+    /// Replaces the default [`DirectDialer`] with a custom [`Dialer`]
+    /// establishing outbound TCP, Unix, or `AF_VSOCK` streams.
+    pub fn dialer(mut self, dialer: impl Dialer) -> Self {
+        self.dialer = Some(Arc::new(dialer));
         self
     }
 
@@ -871,7 +1264,7 @@ mod sealed {
 /// [`Gate::drain`] to an immediate stop from another thread.
 #[derive(Debug, Clone)]
 pub struct Handle {
-    rules: Arc<RwLock<Arc<allow::RuleSet>>>,
+    rules: Arc<RwLock<Arc<RuleSet>>>,
     stopping: Arc<AtomicBool>,
     wire: wire::Handle,
 }
@@ -881,29 +1274,29 @@ impl Handle {
     /// Existing open connections continue uninterrupted.
     pub fn allow(&self, allow: Vec<Rule>) {
         let mut guard = self.rules.write().unwrap_or_else(PoisonError::into_inner);
-        let deny = guard.raw_deny().to_vec();
-        *guard = Arc::new(allow::RuleSet::compile(allow, deny));
+        let deny = guard.deny_rules().to_vec();
+        *guard = Arc::new(RuleSet::new(allow, deny));
     }
 
     /// Replaces the `deny` list while keeping the existing `allow` list.
     /// Existing open connections continue uninterrupted.
     pub fn deny(&self, deny: Vec<Rule>) {
         let mut guard = self.rules.write().unwrap_or_else(PoisonError::into_inner);
-        let allow = guard.raw_allow().to_vec();
-        *guard = Arc::new(allow::RuleSet::compile(allow, deny));
+        let allow = guard.allow_rules().to_vec();
+        *guard = Arc::new(RuleSet::new(allow, deny));
     }
 
     /// Atomically replaces both the `allow` and `deny` lists.
     /// Existing open connections continue uninterrupted.
     pub fn rules(&self, allow: Vec<Rule>, deny: Vec<Rule>) {
-        let compiled = Arc::new(allow::RuleSet::compile(allow, deny));
+        let compiled = Arc::new(RuleSet::new(allow, deny));
         *self.rules.write().unwrap_or_else(PoisonError::into_inner) = compiled;
     }
 
     /// Returns a snapshot of the currently active `(allow, deny)` rules.
     pub fn current_rules(&self) -> (Vec<Rule>, Vec<Rule>) {
         let guard = self.rules.read().unwrap_or_else(PoisonError::into_inner);
-        (guard.raw_allow().to_vec(), guard.raw_deny().to_vec())
+        (guard.allow_rules().to_vec(), guard.deny_rules().to_vec())
     }
 
     /// Returns a live snapshot of connection and byte counters.
@@ -1051,7 +1444,9 @@ where
 {
     let Server {
         proxy,
-        decide: policy,
+        authenticator,
+        policy,
+        dialer,
         report,
         on_server_event,
     } = server;
@@ -1068,10 +1463,11 @@ where
         source,
         through,
     } = proxy;
-    let rules = Arc::new(RwLock::new(Arc::new(allow::RuleSet::compile(allow, deny))));
+    let rules = Arc::new(RwLock::new(Arc::new(RuleSet::new(allow, deny))));
     let rule_ref = Arc::clone(&rules);
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_stopping = Arc::clone(&stopping);
+    let dialer: Arc<dyn Dialer> = dialer.unwrap_or_else(|| Arc::new(DirectDialer));
     let settings = Arc::new(proxy::Settings {
         request_limit,
         connect_limit,
@@ -1088,7 +1484,9 @@ where
         carry(
             &rules,
             &settings,
+            authenticator.as_deref(),
             policy.as_deref(),
+            dialer.as_ref(),
             &worker_stopping,
             report.as_ref().map(Arc::clone),
             connection,
@@ -1124,10 +1522,13 @@ where
 }
 
 /// Serves one connection from its request to handoff on the `epoll` loop.
+#[allow(clippy::too_many_arguments)]
 fn carry<C>(
-    rules: &allow::RuleSet,
+    rules: &RuleSet,
     settings: &proxy::Settings,
-    policy: Option<&proxy::PolicyFn>,
+    authenticator: Option<&dyn Authenticator>,
+    policy: Option<&dyn Policy>,
+    dialer: &dyn Dialer,
     stopping: &AtomicBool,
     report: Option<ReportHook>,
     mut connection: wire::Connection<C>,
@@ -1138,6 +1539,7 @@ fn carry<C>(
     let number = connection.number();
     let proxy::Opened {
         peer,
+        identity,
         protocol,
         destination,
         outcome,
@@ -1145,7 +1547,9 @@ fn carry<C>(
         number,
         rules,
         settings,
+        authenticator,
         policy,
+        dialer,
         stopping,
         connection.client(),
     );
@@ -1153,6 +1557,7 @@ fn carry<C>(
         Ok(proxy::Connected {
             stream,
             leftover,
+            prepend_to_client,
             resolved,
             overrides,
         }) => {
@@ -1161,6 +1566,7 @@ fn carry<C>(
                 Report {
                     connection: number,
                     peer: peer.clone(),
+                    identity: identity.clone(),
                     protocol,
                     destination: destination.clone(),
                     event: Event::Allowed { resolved },
@@ -1168,6 +1574,9 @@ fn carry<C>(
             );
             if !leftover.is_empty() {
                 connection = connection.prepend(leftover);
+            }
+            if !prepend_to_client.is_empty() {
+                connection = connection.prepend_to_client(prepend_to_client);
             }
             if let Some(idle) = overrides.idle_limit {
                 connection = connection.idle(idle);
@@ -1188,6 +1597,7 @@ fn carry<C>(
                         Report {
                             connection: number,
                             peer,
+                            identity,
                             protocol,
                             destination,
                             event: Event::Ended {
@@ -1200,13 +1610,18 @@ fn carry<C>(
                     );
                 });
             }
-            connection.join(stream);
+            match stream {
+                Outbound::Tcp(stream) => connection.join(stream),
+                Outbound::Unix(stream) => connection.join(stream),
+                Outbound::Vsock(stream) => connection.join(stream),
+            }
         }
         Err(refusal) => emit_report(
             report.as_ref(),
             Report {
                 connection: number,
                 peer,
+                identity,
                 protocol,
                 destination,
                 event: Event::Refused(refusal),

@@ -1,12 +1,19 @@
 //! Text parsing and formatting for concrete destinations (`example.com:443`),
-//! allow/deny rules (`*.example.com:443`, `10.0.0.0/8:*`, `[fc00::/7]:443`),
-//! and upstream proxy endpoints (`http://`, `socks5h://`, `socks5://`).
+//! port specifications (`443`, `8000-8999`, `*`), allow/deny rules
+//! (`*.example.com:443`, `10.0.0.0/8:*`, `[fc00::/7]:443`), and upstream
+//! proxy endpoints (`http://`, `socks5h://`, `socks5://`, and `+unix://` /
+//! `+vsock://` transports).
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::{Credentials, Destination, EVERY_PORT, Rule, Target, Upstream, UpstreamScheme};
+use wire::vsock;
+
+use crate::{
+    Credentials, Destination, PortSpec, Rule, Target, Upstream, UpstreamScheme, UpstreamTarget,
+};
 
 /// The host of a destination, as a text gives it.
 pub(crate) enum Host<'a> {
@@ -147,6 +154,56 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Decodes standard padded Base64 (RFC 4648 §4), rejecting non-alphabet bytes,
+/// invalid lengths, misplaced padding, and non-zero trailing pad bits.
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let mut chunks = chunks.iter().peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
 /// A text that is not a concrete destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotADestination(pub(crate) String);
@@ -218,6 +275,50 @@ impl fmt::Display for Destination {
     }
 }
 
+/// A text that is not a valid port specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotAPortSpec(pub(crate) String);
+
+impl fmt::Display for NotAPortSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = &self.0;
+        write!(
+            formatter,
+            "`{text}` is not a port (`1..=65535`), inclusive range (`start-end`), or `*`"
+        )
+    }
+}
+
+impl std::error::Error for NotAPortSpec {}
+
+impl FromStr for PortSpec {
+    type Err = NotAPortSpec;
+
+    fn from_str(text: &str) -> Result<PortSpec, NotAPortSpec> {
+        let bad = || NotAPortSpec(text.to_owned());
+        if text == "*" {
+            return Ok(PortSpec::ANY);
+        }
+        if let Some((lo, hi)) = text.split_once('-') {
+            let start = parse_port(lo).ok_or_else(bad)?;
+            let end = parse_port(hi).ok_or_else(bad)?;
+            return PortSpec::range(start, end).ok_or_else(bad);
+        }
+        let port = parse_port(text).ok_or_else(bad)?;
+        PortSpec::single(port).ok_or_else(bad)
+    }
+}
+
+impl fmt::Display for PortSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.bounds() {
+            None => formatter.write_str("*"),
+            Some((lo, hi)) if lo == hi => write!(formatter, "{lo}"),
+            Some((lo, hi)) => write!(formatter, "{lo}-{hi}"),
+        }
+    }
+}
+
 /// A text that is not a valid allow/deny rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotARule(pub(crate) String);
@@ -227,26 +328,22 @@ impl fmt::Display for NotARule {
         let text = &self.0;
         write!(
             formatter,
-            "`{text}` is not a host, `*.domain`, IP, or CIDR, a colon, and a port from 1 to 65535 or `*`"
+            "`{text}` is not a host, `*.domain`, IP, or CIDR, a colon, and a port, port range, or `*`"
         )
     }
 }
 
 impl std::error::Error for NotARule {}
 
-/// Parses an allow/deny rule such as `example.com:443`, `*.example.com:*`,
-/// `10.0.0.0/8:443`, `[fc00::/7]:*`, or `*:*`.
+/// Parses an allow/deny rule such as `example.com:443`, `example.com:8000-8999`,
+/// `*.example.com:*`, `10.0.0.0/8:443`, `[fc00::/7]:*`, or `*:*`.
 impl FromStr for Rule {
     type Err = NotARule;
 
     fn from_str(text: &str) -> Result<Rule, NotARule> {
         let bad = || NotARule(text.to_owned());
         let (host_part, port_part) = text.rsplit_once(':').ok_or_else(bad)?;
-        let port = if port_part == "*" {
-            EVERY_PORT
-        } else {
-            parse_port(port_part).ok_or_else(bad)?
-        };
+        let port: PortSpec = port_part.parse().map_err(|_| bad())?;
         let target = parse_target(host_part).ok_or_else(bad)?;
         Ok(Rule { target, port })
     }
@@ -313,11 +410,7 @@ impl From<Rule> for String {
 
 impl fmt::Display for Rule {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let port: &dyn fmt::Display = if self.port == EVERY_PORT {
-            &'*'
-        } else {
-            &self.port
-        };
+        let port = self.port;
         match &self.target {
             Target::Any => write!(formatter, "*:{port}"),
             Target::Name(name) => write!(formatter, "{name}:{port}"),
@@ -357,49 +450,151 @@ impl fmt::Display for NotAnUpstream {
         let text = &self.0;
         write!(
             formatter,
-            "`{text}` is not an upstream proxy (`[http://|socks5h://|socks5://][user:pass@]host:port`)"
+            "`{text}` is not an upstream proxy (`[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>`)"
         )
     }
 }
 
 impl std::error::Error for NotAnUpstream {}
 
+/// Validates and normalizes a Unix socket path for an [`Upstream`].
+pub(crate) fn normalize_unix_upstream_path(path: PathBuf) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    if text.is_empty()
+        || text.contains(['\0', '\r', '\n'])
+        || matches!(text, "/" | "." | ".." | "./" | "../")
+    {
+        return None;
+    }
+    if text.starts_with('/') || text.starts_with("./") || text.starts_with("../") {
+        Some(path)
+    } else {
+        Some(Path::new(".").join(path))
+    }
+}
+
+/// Validates a concrete Linux `AF_VSOCK` address for an [`Upstream`].
+pub(crate) fn valid_vsock_upstream(addr: vsock::Addr) -> bool {
+    addr.cid != vsock::CID_ANY && addr.port != 0 && addr.port != vsock::PORT_ANY
+}
+
+enum Transport {
+    Tcp,
+    Unix,
+    Vsock,
+}
+
+fn parse_scheme_and_transport(raw: &str) -> Option<(UpstreamScheme, Transport)> {
+    let (proto, transport) = match raw.split_once('+') {
+        Some((proto, kind)) if kind.eq_ignore_ascii_case("unix") => (proto, Transport::Unix),
+        Some((proto, kind)) if kind.eq_ignore_ascii_case("vsock") => (proto, Transport::Vsock),
+        Some(_) => return None,
+        None => (raw, Transport::Tcp),
+    };
+    let scheme = if proto.eq_ignore_ascii_case("http") {
+        UpstreamScheme::Http
+    } else if proto.eq_ignore_ascii_case("socks5h") {
+        UpstreamScheme::Socks5h
+    } else if proto.eq_ignore_ascii_case("socks5") {
+        UpstreamScheme::Socks5
+    } else {
+        return None;
+    };
+    Some((scheme, transport))
+}
+
+fn parse_userinfo(userinfo: &str) -> Option<Credentials> {
+    let (username, password) = userinfo.split_once(':')?;
+    Credentials::new(username, password).ok()
+}
+
 impl FromStr for Upstream {
     type Err = NotAnUpstream;
 
     fn from_str(text: &str) -> Result<Upstream, NotAnUpstream> {
         let bad = || NotAnUpstream(text.to_owned());
-        let (scheme, rest) = if let Some((raw_scheme, rest)) = text.split_once("://") {
-            let scheme = if raw_scheme.eq_ignore_ascii_case("http") {
-                UpstreamScheme::Http
-            } else if raw_scheme.eq_ignore_ascii_case("socks5h") {
-                UpstreamScheme::Socks5h
-            } else if raw_scheme.eq_ignore_ascii_case("socks5") {
-                UpstreamScheme::Socks5
-            } else {
-                return Err(bad());
-            };
-            (scheme, rest)
+        let (scheme, transport, rest) = if let Some((raw_scheme, rest)) = text.split_once("://") {
+            let (scheme, transport) = parse_scheme_and_transport(raw_scheme).ok_or_else(bad)?;
+            (scheme, transport, rest)
         } else {
-            (UpstreamScheme::Http, text)
+            (UpstreamScheme::Http, Transport::Tcp, text)
         };
-        if rest.contains(['/', '?', '#', '\r', '\n']) {
-            return Err(bad());
-        }
-        let (credentials, host_port) = match rest.rsplit_once('@') {
-            Some((userinfo, host_port)) => {
-                let (username, password) = userinfo.split_once(':').ok_or_else(bad)?;
-                let creds = Credentials::new(username, password).map_err(|_| bad())?;
-                (Some(creds), host_port)
+        match transport {
+            Transport::Tcp => {
+                if rest.contains(['/', '?', '#', '\r', '\n']) {
+                    return Err(bad());
+                }
+                let (credentials, host_port) = match rest.rsplit_once('@') {
+                    Some((userinfo, host_port)) => {
+                        (Some(parse_userinfo(userinfo).ok_or_else(bad)?), host_port)
+                    }
+                    None => (None, rest),
+                };
+                let destination: Destination = host_port.parse().map_err(|_| bad())?;
+                Ok(Upstream {
+                    scheme,
+                    target: UpstreamTarget::Tcp(destination),
+                    credentials,
+                })
             }
-            None => (None, rest),
-        };
-        let destination: Destination = host_port.parse().map_err(|_| bad())?;
-        Ok(Upstream {
-            scheme,
-            destination,
-            credentials,
-        })
+            Transport::Unix => {
+                if rest.contains(['\0', '\r', '\n']) {
+                    return Err(bad());
+                }
+                let (credentials, path_str) =
+                    if rest.starts_with('/') || rest.starts_with("./") || rest.starts_with("../") {
+                        (None, rest)
+                    } else {
+                        let slash = rest.find('/').ok_or_else(bad)?;
+                        let prefix = &rest[..slash];
+                        if let Some(userinfo) = prefix.strip_suffix('@') {
+                            (
+                                Some(parse_userinfo(userinfo).ok_or_else(bad)?),
+                                &rest[slash..],
+                            )
+                        } else if let Some(userinfo) = prefix.strip_suffix("@.") {
+                            (
+                                Some(parse_userinfo(userinfo).ok_or_else(bad)?),
+                                &rest[slash - 1..],
+                            )
+                        } else if let Some(userinfo) = prefix.strip_suffix("@..") {
+                            (
+                                Some(parse_userinfo(userinfo).ok_or_else(bad)?),
+                                &rest[slash - 2..],
+                            )
+                        } else {
+                            return Err(bad());
+                        }
+                    };
+                let path = normalize_unix_upstream_path(PathBuf::from(path_str)).ok_or_else(bad)?;
+                Ok(Upstream {
+                    scheme,
+                    target: UpstreamTarget::Unix(path),
+                    credentials,
+                })
+            }
+            Transport::Vsock => {
+                if rest.contains(['/', '?', '#', '\r', '\n']) {
+                    return Err(bad());
+                }
+                let (credentials, addr_part) = match rest.rsplit_once('@') {
+                    Some((userinfo, addr_part)) => {
+                        (Some(parse_userinfo(userinfo).ok_or_else(bad)?), addr_part)
+                    }
+                    None => (None, rest),
+                };
+                let addr: vsock::Addr =
+                    format!("vsock://{addr_part}").parse().map_err(|_| bad())?;
+                if !valid_vsock_upstream(addr) {
+                    return Err(bad());
+                }
+                Ok(Upstream {
+                    scheme,
+                    target: UpstreamTarget::Vsock(addr),
+                    credentials,
+                })
+            }
+        }
     }
 }
 
@@ -424,13 +619,19 @@ impl fmt::Display for Upstream {
             UpstreamScheme::Socks5 => "socks5",
             UpstreamScheme::Socks5h => "socks5h",
         };
-        match &self.credentials {
-            Some(creds) => write!(
-                formatter,
-                "{scheme}://{}:{}@{}",
-                creds.username, creds.password, self.destination
-            ),
-            None => write!(formatter, "{scheme}://{}", self.destination),
+        let suffix = match &self.target {
+            UpstreamTarget::Tcp(_) => "",
+            UpstreamTarget::Unix(_) => "+unix",
+            UpstreamTarget::Vsock(_) => "+vsock",
+        };
+        write!(formatter, "{scheme}{suffix}://")?;
+        if let Some(creds) = &self.credentials {
+            write!(formatter, "{}:{}@", creds.username, creds.password)?;
+        }
+        match &self.target {
+            UpstreamTarget::Tcp(dst) => write!(formatter, "{dst}"),
+            UpstreamTarget::Unix(path) => write!(formatter, "{}", path.display()),
+            UpstreamTarget::Vsock(addr) => write!(formatter, "{}:{}", addr.cid, addr.port),
         }
     }
 }
@@ -488,13 +689,17 @@ mod tests {
     fn rules_round_trip_and_reject_malformed_patterns() {
         let valid = [
             "example.com:443",
+            "example.com:8000-8999",
             "*.example.com:443",
+            "*.example.com:1024-65535",
             "*.example.com:*",
             "*:443",
+            "*:8000-8999",
             "*:*",
             "192.0.2.7:80",
             "[2001:db8::7]:443",
             "10.0.0.0/8:443",
+            "10.0.0.0/8:8000-8080",
             "10.0.0.0/8:*",
             "[fc00::/7]:443",
             "[2001:db8::/32]:*",
@@ -504,6 +709,11 @@ mod tests {
             assert_eq!(rule.to_string(), text);
             assert_eq!(rule.to_string().parse(), Ok(rule));
         }
+        // Single-element port ranges canonicalize to a single port.
+        assert_eq!(
+            "example.com:443-443".parse::<Rule>().unwrap().to_string(),
+            "example.com:443"
+        );
         // Host bits in CIDRs are masked cleanly, and IPv4-mapped CIDRs canonicalize.
         assert_eq!(
             "10.1.2.3/8:443".parse::<Rule>().unwrap().to_string(),
@@ -536,6 +746,13 @@ mod tests {
             "10.0.0.0/:443",
             "127.1:80",
             "2001:db8::/32:443",
+            "example.com:0-80",
+            "example.com:8999-8000",
+            "example.com:8000-",
+            "example.com:-8000",
+            "example.com:8000-8001-8002",
+            "example.com:8000-65536",
+            "example.com:80-*",
         ];
         for text in invalid {
             assert!(text.parse::<Rule>().is_err(), "{text}");
@@ -545,20 +762,37 @@ mod tests {
     #[test]
     fn upstream_parses_schemes_and_credentials_and_rejects_wildcards() {
         let bare: Upstream = "proxy.example.com:8080".parse().unwrap();
-        assert_eq!(bare.scheme, UpstreamScheme::Http);
-        assert_eq!(bare.destination.to_string(), "proxy.example.com:8080");
-        assert!(bare.credentials.is_none());
+        assert_eq!(bare.scheme(), UpstreamScheme::Http);
+        assert_eq!(
+            bare.destination().unwrap().to_string(),
+            "proxy.example.com:8080"
+        );
+        assert!(bare.credentials().is_none());
 
         for text in [
             "http://proxy.example.com:8080",
             "http://alice:p@ss@proxy.example.com:8080",
             "socks5h://127.0.0.1:1080",
             "socks5://user:pass@[::1]:1080",
+            "http+unix:///run/gate.sock",
+            "http+unix://./proxy.sock",
+            "http+unix:///tmp/dir@1/proxy.sock",
+            "http+unix://alice:p@ss@/run/gate.sock",
+            "socks5h+unix://bob:pw@./gate.sock",
+            "socks5+unix://../gate.sock",
+            "http+vsock://2:3128",
+            "socks5h+vsock://alice:pw@1:1080",
+            "socks5+vsock://2:1080",
         ] {
             let parsed: Upstream = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(parsed.to_string(), text);
             assert_eq!(parsed.to_string().parse(), Ok(parsed));
         }
+
+        // Named vsock CIDs normalize to numeric CIDs.
+        let vsock_host: Upstream = "http+vsock://host:3128".parse().unwrap();
+        assert_eq!(vsock_host.to_string(), "http+vsock://2:3128");
+        assert!(vsock_host.destination().is_none());
 
         for bad in [
             "*:8080",
@@ -569,18 +803,42 @@ mod tests {
             "http://proxy.example.com:8080/path",
             "http://:pass@proxy.example.com:8080",
             "http://useronly@proxy.example.com:8080",
+            "http+unix://",
+            "http+unix:///",
+            "http+unix://relative.sock",
+            "http+unix://:pass@/run/gate.sock",
+            "http+unix://useronly@/run/gate.sock",
+            "http+vsock://any:3128",
+            "http+vsock://2:0",
+            "http+vsock://2:any",
+            "http+other://127.0.0.1:8080",
         ] {
             assert!(bad.parse::<Upstream>().is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn base64_encodes_rfc4648_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"alice:secret"), "YWxpY2U6c2VjcmV0");
+    fn base64_encodes_and_decodes_rfc4648_vectors() {
+        for (raw, encoded) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (b"alice:secret", "YWxpY2U6c2VjcmV0"),
+        ] {
+            assert_eq!(base64_encode(raw), encoded);
+            assert_eq!(base64_decode(encoded).as_deref(), Some(raw));
+        }
+        // Invalid lengths, non-alphabet bytes, misplaced padding, non-zero pad bits.
+        for bad in [
+            "a", "ab", "abc", "Zg=", "Zg=a", "==== ", "====", "Zh==", "Zm9=", "Zm9v====", "Zm 9v",
+            "Zm9!",
+        ] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -630,14 +888,18 @@ mod tests {
         assert!(Destination::try_from(zero_port).is_err());
 
         // Rule constructors
-        assert_eq!(Rule::any(EVERY_PORT).to_string(), "*:*");
+        assert_eq!(Rule::any(crate::EVERY_PORT).to_string(), "*:*");
         assert_eq!(Rule::any(443).to_string(), "*:443");
+        assert_eq!(
+            Rule::any(PortSpec::range(8000, 8999).unwrap()).to_string(),
+            "*:8000-8999"
+        );
         let rn = Rule::name("Example.COM.", 443).unwrap();
         assert_eq!(rn.target(), &Target::Name("example.com".into()));
-        assert_eq!(rn.port(), 443);
+        assert_eq!(rn.port(), PortSpec::from(443));
         assert!(Rule::name("127.0.0.1", 443).is_err());
         assert!(Rule::name("*.example.com", 443).is_err());
-        let rs = Rule::subdomain("Example.ORG.", EVERY_PORT).unwrap();
+        let rs = Rule::subdomain("Example.ORG.", PortSpec::ANY).unwrap();
         assert_eq!(rs.to_string(), "*.example.org:*");
         assert!(Rule::subdomain("127.0.0.1", 80).is_err());
         assert!(Rule::subdomain("*.example.org", 80).is_err());
@@ -659,12 +921,22 @@ mod tests {
         assert!(Credentials::new("alice", "p\rw").is_err());
         assert!(Credentials::new("alice", "p\nw").is_err());
 
-        // Upstream constructors
+        // Upstream constructors (TCP, Unix, vsock)
         let dst = Destination::new("proxy.example", 1080).unwrap();
         let u = Upstream::socks5h(dst.clone()).with_credentials(c.clone());
         assert_eq!(u.scheme(), UpstreamScheme::Socks5h);
-        assert_eq!(u.destination(), &dst);
+        assert_eq!(u.destination(), Some(&dst));
         assert_eq!(u.credentials(), Some(&c));
         assert_eq!(u.to_string(), "socks5h://alice:p@:ss@proxy.example:1080");
+
+        let ux = Upstream::unix(UpstreamScheme::Http, "proxy.sock").unwrap();
+        assert_eq!(ux.to_string(), "http+unix://./proxy.sock");
+        assert!(Upstream::unix(UpstreamScheme::Http, "/").is_err());
+        let vs = Upstream::vsock(UpstreamScheme::Socks5h, vsock::Addr::new(2, 1080)).unwrap();
+        assert_eq!(vs.to_string(), "socks5h+vsock://2:1080");
+        assert!(
+            Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(vsock::CID_ANY, 80)).is_err()
+        );
+        assert!(Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(2, 0)).is_err());
     }
 }
