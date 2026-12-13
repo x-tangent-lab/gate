@@ -2,7 +2,7 @@
 
 Connect each connection accepted on a socket to its destination, or refuse it, and copy the bytes both ways. It serves the socket as a proxy that lets a connection through when its host and port are on the caller's list.
 
-This describes the crate as it is on `main` on 7 December 2026.
+This describes the crate on 13 December 2026.
 
 ## Scope
 
@@ -18,7 +18,7 @@ What it does:
 - Goes out through another HTTP or SOCKS 5 proxy (with optional authentication) when told of one.
 - Takes new `allow` / `deny` rules while it serves.
 - Stops when the caller drops it.
-- Is a library, and a root command configured via `clic` 1.1 (`.toml`/`.json` files, `GATE_*` env vars, and CLI flags/key=value overrides).
+- Is a library, and a root command configured via `clic` 2.1 (`.toml`/`.json` files, `GATE_*` env vars, and CLI flags/key=value overrides).
 
 It is built on the `wire` crate, which serves the socket and copies the bytes. The gate adds what a proxy is: it reads the request, decides with the list, connects, answers and reports.
 
@@ -38,7 +38,7 @@ What it must not know:
 ### The socket and its connections
 
 - The caller gives the gate a listening stream socket (`TcpListener`, `UnixListener`, or `vsock::VsockListener`). The gate opens none itself.
-- Built on `wire` `v0.2.0`, the gate serves the socket on an `epoll` + `splice(2)` loop with cached decision workers for request parsing and dialing.
+- Built on `wire` `v1.1.1`, the gate serves the socket on an `epoll` + `splice(2)` loop with cached decision workers for request parsing and dialing.
 - It numbers the connections from 1, in the order it accepted them.
 - It serves no more connections at the same time than `max_connections`. A client that comes while that many are open waits until one of them has ended.
 - A connection counts from the moment it is accepted until it ends: while its request is read, while its destination is opened, and while its bytes are copied.
@@ -237,13 +237,13 @@ What it must not know:
 The features in `Cargo.toml`:
 
 - `serde`: `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report` can be read from and written to any `serde` format. Brings in `serde` and `humantime-serde`.
-- `command`: the `gate` root command (on by default). Brings in `clic` 1.1, `humantime`, `libc`, and `rustix`, with no `serde` dependency.
+- `command`: the `gate` root command (on by default). Brings in `clic` 2.1, `humantime`, `libc`, and `rustix`, with no `serde` dependency.
 - `default` is `command`.
 - With neither feature (`--no-default-features`), the crate is the library and depends on `wire` alone.
 
 ## The command
 
-Root command driven by `clic` 1.1 (`#[derive(Clic)]`, `overrides = "both"`).
+Root command driven by `clic` 2.1 (`#[derive(Clic)]`, `overrides = "both"`).
 
 **Global options**
 
@@ -305,7 +305,7 @@ The two worked examples (TOML files, shell commands, and folded library code) li
 - `src/socks.rs`: SOCKS 5 server (RFC 1928) and upstream client (`socks5h://`/`socks5://` with optional RFC 1929 auth).
 - `src/proxy.rs`: transport-agnostic buffered stream reader, protocol detection, custom policy invocation, dialing (direct with local-IP/deny checks or via upstream), and handoff preparation.
 - `src/read.rs` / `src/write.rs`: `serde`-only helpers (proxy defaults, keepalive shorthand/full form, `io::Error` text round-trip).
-- `src/main.rs`: root `gate` binary driven by `clic` 1.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP`, `signalfd`, TCP `workers`, Unix `mode`, `vsock://`).
+- `src/main.rs`: root `gate` binary driven by `clic` 2.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP`, `signalfd`, TCP `workers`, Unix `mode`, `vsock://`).
 - `src/control.rs`: CLI-only `0o600` Unix control socket server (`rules`, `allow`, `deny`, `stats`, `drain`).
 - `tests/`: `gate.rs` (library integration tests), `command.rs` (CLI integration tests), `data.rs` (`serde` round-trip tests), and `trial/mod.rs` (child process harness with signal support).
 
@@ -322,6 +322,7 @@ The tests need no internet: proxies, destinations, and mock upstreams run on loo
 
 ## Decisions
 
+- **Update dependencies to `wire` `v1.1.1`, `clic` `v2.1.0`, and latest crates.io patches.** On 13 December 2026 the owner requested updating dependencies: `wire` moved from `v0.2.0` to `v1.1.1` (adopting `wire::Config`, root `wire::Keepalive`, and `wire::Ended` in `on_end`), `clic` moved from `v1.1.0` to `v2.1.0` (dropping redundant `#[clic(default)]` on the nested `proxy` struct), and `serde`/`serde_json`/transitive lockfile entries moved to their latest compatible versions.
 - **Upgrade CLI to `clic` `v1.1.0` root command, `SIGHUP` reload, `--control`, and `v0.2.0`.** On 7 December 2026 the owner approved upgrading the `gate` binary to a `clic` 1.1 root command (removing `serde` from `command`), replacing 1s file polling with `SIGHUP` config-file reload, adding `signalfd` + `--drain`, `-q`/`--format json`, `--control <path>`, TCP `workers`, Unix `mode`, `vsock://`, `through_username`/`through_password` (`clic::Secret`), expanding CI to test feature combinations, and releasing `v0.2.0`.
 - **Generic policy, validated rules, enriched reports, and upstream auth/SOCKS 5.** On 7 December 2026 the owner approved separating concrete `Destination` from validated `Rule` (adding IPv4/IPv6 CIDR ranges and `deny`-overrides-`allow`), adding `serve_with` custom policy hooks with per-connection `Overrides`, enriching `Report` with `peer`, `protocol`, `resolved`, `duration`, and `Refusal::Denied`, and adding `Upstream` with HTTP Basic `Proxy-Authorization` and SOCKS 5 (`socks5h://`, `socks5://`) support.
 - **Upgrade to `wire` `v0.2.0`.** On 7 December 2026 the owner approved upgrading the transport engine to `wire` `v0.2.0` (`epoll` + `splice(2)` data plane, buffered request reading with `prepend`, unified `Listener` over TCP/Unix/vsock, `Gate::stats`, `Gate::drain`, `Proxy::default`, and transport controls `max_duration`, `max_bytes`, `keepalive`, and `source`).
