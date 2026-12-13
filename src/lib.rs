@@ -16,14 +16,14 @@ use std::net::{IpAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wire::Serving;
 use wire::vsock::VsockListener;
 
 pub use text::{NotADestination, NotARule, NotAnUpstream};
+pub use wire::Keepalive;
 pub use wire::Stats;
-pub use wire::tcp::Keepalive;
 pub use wire::vsock;
 
 /// Default time limit for a client to send its complete proxy request.
@@ -422,24 +422,24 @@ mod sealed {
 
     impl Listen for TcpListener {
         fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
-            start_gate(proxy, policy, report, |max, idle, each| {
-                wire::tcp::serve(self, max, idle, each)
+            start_gate(proxy, policy, report, |config, each| {
+                wire::tcp::serve(self, config, each)
             })
         }
     }
 
     impl Listen for UnixListener {
         fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
-            start_gate(proxy, policy, report, |max, idle, each| {
-                wire::unix::serve(self, max, idle, each)
+            start_gate(proxy, policy, report, |config, each| {
+                wire::unix::serve(self, config, each)
             })
         }
     }
 
     impl Listen for VsockListener {
         fn start(self, proxy: Proxy, policy: Option<Decide>, report: Tell) -> io::Result<Gate> {
-            start_gate(proxy, policy, report, |max, idle, each| {
-                wire::vsock::serve(self, max, idle, each)
+            start_gate(proxy, policy, report, |config, each| {
+                wire::vsock::serve(self, config, each)
             })
         }
     }
@@ -552,8 +552,7 @@ fn start_gate<C>(
     policy: Option<Arc<proxy::PolicyFn>>,
     report: Arc<dyn Fn(Report) + Send + Sync>,
     bind: impl FnOnce(
-        usize,
-        Option<Duration>,
+        wire::Config,
         Box<dyn Fn(wire::Connection<C>) + Send + Sync>,
     ) -> io::Result<Serving>,
 ) -> io::Result<Gate>
@@ -600,7 +599,11 @@ where
             connection,
         );
     });
-    let serving = bind(max_connections, idle_limit, each)?;
+    let mut config = wire::Config::new().max_connections(max_connections);
+    if let Some(idle) = idle_limit {
+        config = config.idle(idle);
+    }
+    let serving = bind(config, each)?;
     Ok(Gate {
         rules,
         stopping,
@@ -641,7 +644,6 @@ fn carry<C>(
             resolved,
             overrides,
         }) => {
-            let started = Instant::now();
             report(Report {
                 connection: number,
                 peer: peer.clone(),
@@ -665,16 +667,16 @@ fn carry<C>(
                 connection = connection.keepalive(keepalive);
             }
             connection
-                .on_end(move |sent, received| {
+                .on_end(move |ended| {
                     report(Report {
                         connection: number,
                         peer,
                         protocol,
                         destination,
                         event: Event::Ended {
-                            sent,
-                            received,
-                            duration: started.elapsed(),
+                            sent: ended.sent,
+                            received: ended.received,
+                            duration: ended.duration,
                         },
                     });
                 })

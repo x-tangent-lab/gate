@@ -30,7 +30,7 @@ Sandboxes, agents, or anything of a project that uses it. A caller gives it a li
 
 ## The command
 
-The crate is a library and a root command configured via `clic` 1.1 (`overrides = "both"`): `.toml` or `.json` files via `-c`/`--config`, `GATE_*` environment variables, and `--flag` or `key=value` CLI overrides.
+The crate is a library and a root command configured via `clic` 2.1 (`overrides = "both"`): `.toml` or `.json` files via `-c`/`--config`, `GATE_*` environment variables, and `--flag` or `key=value` CLI overrides.
 
 ```text
 gate -c gate.toml

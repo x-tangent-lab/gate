@@ -6,7 +6,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
-use wire::tcp::Keepalive;
+use wire::Keepalive;
 
 use crate::{DEFAULT_CONNECT_LIMIT, DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_LIMIT};
 
@@ -54,10 +54,6 @@ pub(crate) fn keepalive<'de, D: Deserializer<'de>>(data: D) -> Result<Option<Kee
     let input = Option::<KeepaliveInput>::deserialize(data)?;
     Ok(input.map(|value| match value {
         KeepaliveInput::Idle(idle) => Keepalive::from_idle(idle),
-        KeepaliveInput::Full(full) => Keepalive {
-            idle: full.idle,
-            interval: full.interval,
-            count: full.count,
-        },
+        KeepaliveInput::Full(full) => Keepalive::new(full.idle, full.interval, full.count),
     }))
 }
