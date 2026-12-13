@@ -1,10 +1,12 @@
 //! The `gate` command: serves the address that its configuration names as an
-//! HTTP and SOCKS 5 allowlist proxy, prints structured or plain-text events,
-//! reloads `-c` config files on `SIGHUP`, optionally accepts dynamic control
-//! commands over a `--control` Unix socket, and shuts down cleanly on `SIGINT`
-//! or `SIGTERM`.
+//! HTTP and SOCKS 5 allowlist proxy, prints structured or plain-text events
+//! over a bounded non-blocking stdout writer, reloads `-c` config files on
+//! `SIGHUP`, optionally accepts dynamic control commands over a non-blocking
+//! `--control` Unix socket, and shuts down cleanly (with two-stage drain
+//! escalation) on `SIGINT` or `SIGTERM`.
 
 mod control;
+mod output;
 
 use std::env;
 use std::error::Error;
@@ -19,23 +21,31 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr;
 use std::str::FromStr;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Secret, Verbosity, Written};
 use gate::vsock::{self, VsockListener};
 use gate::{
-    Credentials, EndReason, Event, Gate, Keepalive, Proxy, Refusal, Report, Rule, Stats, Upstream,
+    Authenticator, Credentials, Gate, Handle, Keepalive, Listener, Proxy, Rule, Server,
+    ServerEvent, Stats, Upstream,
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::io::Errno;
 
 use crate::control::{Action, ControlServer};
+use crate::output::Output;
 
 /// Serve an HTTP and SOCKS 5 proxy that allows listed destinations and refuses
 /// the rest.
 #[derive(Clic)]
-#[clic(name = "gate", version, overrides = "both")]
+#[clic(
+    name = "gate",
+    version,
+    overrides = "both",
+    remap("proxy.allow" => "allow", short = 'a'),
+)]
 struct Cli {
     #[clic(flatten)]
     verbosity: Verbosity,
@@ -43,25 +53,27 @@ struct Cli {
     #[clic(default = Format::Text)]
     format: Format,
     /// Gracefully drain active connections for up to this duration on SIGINT/SIGTERM.
+    #[clic(short = 'd')]
     drain: Option<Span>,
-    /// Optional Unix control socket (`0o600`) for live `rules`/`allow`/`deny`/`stats`/`drain`.
+    /// Optional Unix control socket (`0o600`) for live `rules`/`allow`/`deny`/`stats`/`close`/`drain`.
     control: Option<clic::Path>,
     /// Address to listen on: IP:port (port `0` picks a free port), Unix path
     /// starting with `/` or `.`, or `vsock://<cid>:<port>`.
+    #[clic(short = 'l')]
     listen: Written,
     /// Independent `SO_REUSEPORT` serving loops for a TCP listener.
-    #[clic(default = 1, min = 1)]
+    #[clic(default = 1, min = 1, short = 'w')]
     workers: usize,
     /// Octal permission mode for a listening Unix socket (e.g. `"0660"`).
     mode: Option<FileMode>,
-    /// Proxy rules, limits, and optional upstream proxy.
+    /// Proxy rules, limits, authentication, and optional upstream proxy.
     proxy: ProxyArgs,
 }
 
 /// Proxy configuration table (`[proxy]`).
 #[derive(Clic)]
 struct ProxyArgs {
-    /// Rules for destinations allowed through (names, `*.domain`, IPs, CIDRs, `*`).
+    /// Rules for destinations allowed through (names, `*.domain`, IPs, CIDRs, `*`, ports/ranges).
     #[clic(default)]
     allow: Vec<RuleArg>,
     /// Rules for destinations explicitly denied (overrides `allow`).
@@ -84,12 +96,16 @@ struct ProxyArgs {
     keepalive: Option<Span>,
     /// Local IP address to bind outbound TCP connections to.
     source: Option<IpAddr>,
-    /// Upstream HTTP or SOCKS 5 proxy (`[http://|socks5h://|socks5://][user:pass@]host:port`).
+    /// Upstream HTTP or SOCKS 5 proxy (`[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>`).
     through: Option<UpstreamArg>,
     /// Username for the upstream proxy when not embedded in `through`.
     through_username: Option<String>,
     /// Password for the upstream proxy (redacted in `--print-config`).
     through_password: Option<Secret<String>>,
+    /// Require clients to authenticate with this username (HTTP Basic and SOCKS 5 RFC 1929).
+    client_username: Option<String>,
+    /// Required password for authenticating clients (redacted in `--print-config`).
+    client_password: Option<Secret<String>>,
 }
 
 /// A validated allow/deny rule wrapper for `clic`.
@@ -175,6 +191,47 @@ struct Checked {
     workers: usize,
     mode: Option<u32>,
     proxy: Proxy,
+    client_auth: Option<Credentials>,
+}
+
+/// Live-rotatable single-credential authenticator shared across workers.
+struct StaticAuth {
+    expected: RwLock<Credentials>,
+}
+
+impl StaticAuth {
+    fn new(credentials: Credentials) -> StaticAuth {
+        StaticAuth {
+            expected: RwLock::new(credentials),
+        }
+    }
+
+    fn update(&self, credentials: Credentials) {
+        *self
+            .expected
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = credentials;
+    }
+}
+
+impl Authenticator for StaticAuth {
+    fn authenticate(&self, username: &str, password: &str) -> Option<String> {
+        let guard = self.expected.read().unwrap_or_else(PoisonError::into_inner);
+        let user_ok = constant_time_eq(username.as_bytes(), guard.username().as_bytes());
+        let pass_ok = constant_time_eq(password.as_bytes(), guard.password().as_bytes());
+        (user_ok && pass_ok).then(|| username.to_owned())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Owned Unix socket file guard that unlinks the socket on drop only if the
@@ -196,131 +253,10 @@ impl Drop for SocketFile {
     }
 }
 
-/// Formatting and verbosity settings for stdout event lines.
-#[derive(Clone, Copy)]
-struct Output {
-    quiet: bool,
-    json: bool,
-}
-
-impl Output {
-    fn listening(self, place: &str) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(&format!(
-                r#"{{"event":"listening","place":"{}"}}"#,
-                json_escape(place)
-            ));
-        } else {
-            say(&format!("listening on {place}"));
-        }
-    }
-
-    fn reloaded(self) {
-        if self.quiet {
-            return;
-        }
-        if self.json {
-            say(r#"{"event":"reloaded"}"#);
-        } else {
-            say("reloaded");
-        }
-    }
-
-    fn report(self, report: &Report) {
-        if self.quiet {
-            return;
-        }
-        if !self.json {
-            say(&report.to_string());
-            return;
-        }
-        let mut fields = String::new();
-        let event_name = match &report.event {
-            Event::Allowed { .. } => "allowed",
-            Event::Refused(_) => "refused",
-            Event::Ended { .. } => "ended",
-            _ => "unknown",
-        };
-        fields.push_str(&format!(
-            r#"{{"event":"{event_name}","connection":{}"#,
-            report.connection
-        ));
-        if let Some(peer) = &report.peer {
-            fields.push_str(&format!(r#","peer":"{}""#, json_escape(peer)));
-        }
-        if let Some(identity) = &report.identity {
-            fields.push_str(&format!(r#","identity":"{}""#, json_escape(identity)));
-        }
-        if let Some(protocol) = report.protocol {
-            fields.push_str(&format!(r#","protocol":"{protocol}""#));
-        }
-        if let Some(destination) = &report.destination {
-            fields.push_str(&format!(
-                r#","destination":"{}""#,
-                json_escape(&destination.to_string())
-            ));
-        }
-        match &report.event {
-            Event::Allowed {
-                resolved: Some(ip), ..
-            } => {
-                fields.push_str(&format!(r#","resolved":"{ip}""#));
-            }
-            Event::Allowed { .. } => {}
-            Event::Refused(why) => {
-                let kind = match why {
-                    Refusal::Unreadable => "unreadable",
-                    Refusal::AuthRequired => "auth-required",
-                    Refusal::NotATunnel => "not-a-tunnel",
-                    Refusal::NotListed => "not-listed",
-                    Refusal::Denied => "denied",
-                    Refusal::Local => "local",
-                    Refusal::Unreachable(_) => "unreachable",
-                    _ => "unknown",
-                };
-                fields.push_str(&format!(r#","reason":"{kind}""#));
-                if let Refusal::Unreachable(error) = why {
-                    fields.push_str(&format!(
-                        r#","error":"{}""#,
-                        json_escape(&error.to_string())
-                    ));
-                }
-            }
-            Event::Ended {
-                sent,
-                received,
-                duration,
-                reason,
-                ..
-            } => {
-                let reason = match reason {
-                    EndReason::Eof => "eof",
-                    EndReason::Idle => "idle",
-                    EndReason::MaxDuration => "max-duration",
-                    EndReason::MaxBytes => "max-bytes",
-                    EndReason::Broken => "broken",
-                    EndReason::Closed => "closed",
-                    EndReason::Stopped => "stopped",
-                    _ => "unknown",
-                };
-                fields.push_str(&format!(
-                    r#","sent":{sent},"received":{received},"duration_ms":{},"reason":"{reason}""#,
-                    duration.as_millis()
-                ));
-            }
-            _ => {}
-        }
-        fields.push('}');
-        say(&fields);
-    }
-}
-
 /// Active running gate instance(s) owned by the main thread.
 pub(crate) struct Running {
     gates: Vec<Gate>,
+    client_auth: Option<Arc<StaticAuth>>,
     socket: Option<SocketFile>,
     mode: Option<u32>,
     output: Output,
@@ -352,6 +288,12 @@ impl Running {
         }
     }
 
+    pub(crate) fn close(&self, connection: u64) {
+        for gate in &self.gates {
+            gate.close(connection);
+        }
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         let mut total = Stats::default();
         for gate in &self.gates {
@@ -376,6 +318,13 @@ impl Running {
             Err(error) => return Err(error.to_string()),
         };
         let checked = validate(parsed.value)?;
+        match (&self.client_auth, checked.client_auth) {
+            (Some(auth), Some(next)) => auth.update(next),
+            (None, None) => {}
+            _ => {
+                eprintln!("gate: reload note: enabling or disabling client auth requires restart");
+            }
+        }
         if let (Some(file), Some(new_mode)) = (&self.socket, checked.mode)
             && self.mode != Some(new_mode)
         {
@@ -388,21 +337,84 @@ impl Running {
         Ok(())
     }
 
-    fn stop(self, drain: Option<Option<Duration>>) {
+    /// Stops all serving gates. When `drain` is `Some(timeout)`, runs drain on
+    /// background threads while continuing to poll `signals` so a second
+    /// `SIGINT` or `SIGTERM` escalates immediately via [`Handle::stop`] without
+    /// skipping final report delivery or Unix socket cleanup.
+    fn stop(self, signals: &OwnedFd, drain: Option<Option<Duration>>) {
         let Running { gates, socket, .. } = self;
-        if let Some(timeout) = drain {
-            let mut handles = Vec::with_capacity(gates.len());
-            for gate in gates {
-                handles.push(thread::spawn(move || gate.drain(timeout)));
-            }
-            for handle in handles {
-                let _ = handle.join();
-            }
-        } else {
-            drop(gates);
+        match drain {
+            None => drop(gates),
+            Some(timeout) => drain_with_escalation(gates, signals, timeout),
         }
         drop(socket);
     }
+}
+
+fn drain_with_escalation(gates: Vec<Gate>, signals: &OwnedFd, timeout: Option<Duration>) {
+    if gates.is_empty() {
+        return;
+    }
+    let handles: Vec<Handle> = gates.iter().map(Gate::handle).collect();
+    let Ok(done_wake) = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK) else {
+        // Fallback if eventfd cannot be allocated.
+        for gate in gates {
+            let _ = gate.drain(timeout);
+        }
+        return;
+    };
+    let done_wake = Arc::new(done_wake);
+    let notify_fd = Arc::clone(&done_wake);
+    let spawned = thread::Builder::new().spawn(move || {
+        let mut workers = Vec::with_capacity(gates.len());
+        for gate in gates {
+            workers.push(thread::spawn(move || gate.drain(timeout)));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+        notify_eventfd(&notify_fd);
+    });
+    let Ok(drainer) = spawned else {
+        for handle in &handles {
+            handle.stop();
+        }
+        return;
+    };
+
+    let mut escalated = false;
+    loop {
+        let mut watch = [
+            PollFd::new(signals, PollFlags::IN),
+            PollFd::new(&*done_wake, PollFlags::IN),
+        ];
+        match poll(&mut watch, None) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => {
+                for handle in &handles {
+                    handle.stop();
+                }
+                break;
+            }
+        }
+        let sig_ready = !watch[0].revents().is_empty();
+        let done_ready = !watch[1].revents().is_empty();
+        if done_ready {
+            break;
+        }
+        if sig_ready
+            && let Some(sig) = read_signal(signals)
+            && sig != libc::SIGHUP as u32
+            && !escalated
+        {
+            for handle in &handles {
+                handle.stop();
+            }
+            escalated = true;
+        }
+    }
+    let _ = drainer.join();
 }
 
 fn main() -> ExitCode {
@@ -428,10 +440,8 @@ fn main() -> ExitCode {
         eprintln!("gate: {warning}");
     }
     let has_config_files = !parsed.files.is_empty();
-    let output = Output {
-        quiet: parsed.value.verbosity.level == LogLevel::Quiet,
-        json: matches!(parsed.value.format, Format::Json),
-    };
+    let quiet = parsed.value.verbosity.level == LogLevel::Quiet;
+    let json = matches!(parsed.value.format, Format::Json);
     let mut drain: Option<Option<Duration>> = parsed.value.drain.map(|s| Some(s.0));
     let control_path = parsed
         .value
@@ -439,9 +449,9 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|p| p.0.components().collect::<PathBuf>());
 
-    // Block SIGINT, SIGTERM, and SIGHUP before any serving thread is spawned
-    // so every thread inherits the mask and this thread receives them via
-    // `signalfd`.
+    // Block SIGINT, SIGTERM, and SIGHUP before any serving or writer thread is
+    // spawned so every thread inherits the mask and this thread receives them
+    // via `signalfd`.
     let signals = match watch_signals() {
         Ok(fd) => fd,
         Err(error) => {
@@ -450,18 +460,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut running, control_server) = match startup(parsed.value, control_path.as_deref(), output)
-    {
-        Ok(started) => started,
-        Err(error) => {
-            eprintln!("gate: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (mut running, mut control_server, output) =
+        match startup(parsed.value, control_path.as_deref(), quiet, json) {
+            Ok(started) => started,
+            Err(error) => {
+                eprintln!("gate: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     run_event_loop(
         &signals,
-        control_server.as_ref(),
+        control_server.as_mut(),
         &mut running,
         has_config_files,
         &args,
@@ -470,7 +480,8 @@ fn main() -> ExitCode {
     );
 
     drop(control_server);
-    running.stop(drain);
+    running.stop(&signals, drain);
+    output.finish();
     ExitCode::SUCCESS
 }
 
@@ -482,12 +493,13 @@ fn validate(cli: Cli) -> Result<Checked, String> {
     if cli.mode.is_some() && !matches!(listen, Listen::Unix(_)) {
         return Err("`mode` is only supported for Unix socket listeners".into());
     }
-    let proxy = build_proxy(cli.proxy)?;
+    let (proxy, client_auth) = build_proxy(cli.proxy)?;
     Ok(Checked {
         listen,
         workers: cli.workers,
         mode: cli.mode.map(|m| m.0),
         proxy,
+        client_auth,
     })
 }
 
@@ -510,7 +522,7 @@ fn parse_listen(written: &Written) -> Result<Listen, String> {
     Ok(Listen::Tcp(addr))
 }
 
-fn build_proxy(args: ProxyArgs) -> Result<Proxy, String> {
+fn build_proxy(args: ProxyArgs) -> Result<(Proxy, Option<Credentials>), String> {
     let mut through = args.through.map(|u| u.0);
     if args.through_username.is_some() || args.through_password.is_some() {
         let Some(upstream) = through else {
@@ -536,6 +548,23 @@ fn build_proxy(args: ProxyArgs) -> Result<Proxy, String> {
         })?;
         through = Some(upstream.with_credentials(credentials));
     }
+
+    let client_auth = match (args.client_username, args.client_password) {
+        (Some(username), password) => {
+            let password = password
+                .map(|secret| secret.expose().to_owned())
+                .unwrap_or_default();
+            let credentials = Credentials::new(username, password).map_err(|err| {
+                format!("invalid `proxy.client_username`/`proxy.client_password`: {err}")
+            })?;
+            Some(credentials)
+        }
+        (None, Some(_)) => {
+            return Err("`proxy.client_password` requires `proxy.client_username`".into());
+        }
+        (None, None) => None,
+    };
+
     let mut proxy = Proxy::new()
         .allow(args.allow.into_iter().map(|r| r.0))
         .deny(args.deny.into_iter().map(|r| r.0))
@@ -564,14 +593,39 @@ fn build_proxy(args: ProxyArgs) -> Result<Proxy, String> {
     if let Some(upstream) = through {
         proxy = proxy.through(upstream);
     }
-    Ok(proxy)
+    Ok((proxy, client_auth))
+}
+
+fn serve_listener<L: Listener>(
+    listener: L,
+    proxy: Proxy,
+    client_auth: Option<&Arc<StaticAuth>>,
+    output: Output,
+) -> io::Result<Gate> {
+    let mut server = Server::new(proxy)
+        .on_report(move |report| output.report(&report))
+        .on_server_event(|event| match event {
+            ServerEvent::AcceptError(err) => eprintln!("gate: accept error: {err}"),
+            ServerEvent::WorkerSpawnFailed(err) => {
+                eprintln!("gate: worker spawn failed: {err}");
+            }
+            ServerEvent::DecisionPanicked { connection, .. } => {
+                eprintln!("gate: decision panicked on connection {connection}");
+            }
+            _ => {}
+        });
+    if let Some(auth) = client_auth {
+        server = server.authenticator(Arc::clone(auth));
+    }
+    server.serve(listener)
 }
 
 fn startup(
     cli: Cli,
     control_path: Option<&Path>,
-    output: Output,
-) -> Result<(Running, Option<ControlServer>), Box<dyn Error>> {
+    quiet: bool,
+    json: bool,
+) -> Result<(Running, Option<ControlServer>, Output), Box<dyn Error>> {
     let checked = validate(cli)?;
     let control = match control_path {
         Some(path) => {
@@ -581,6 +635,10 @@ fn startup(
         }
         None => None,
     };
+    let output = Output::new(quiet, json)?;
+    let client_auth = checked
+        .client_auth
+        .map(|creds| Arc::new(StaticAuth::new(creds)));
 
     let (gates, socket, place) = match checked.listen {
         Listen::Tcp(addr) => {
@@ -592,9 +650,12 @@ fn startup(
             for (index, listener) in listeners.into_iter().enumerate() {
                 let mut proxy = checked.proxy.clone();
                 proxy.max_connections = worker_share(proxy.max_connections, total_workers, index);
-                gates.push(gate::serve(listener, proxy, move |report| {
-                    output.report(&report);
-                })?);
+                gates.push(serve_listener(
+                    listener,
+                    proxy,
+                    client_auth.as_ref(),
+                    output.clone(),
+                )?);
             }
             (gates, None, place)
         }
@@ -602,17 +663,23 @@ fn startup(
             let (listener, file) = listen_at(&path, checked.mode)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
             let place = file.path.display().to_string();
-            let gate = gate::serve(listener, checked.proxy, move |report| {
-                output.report(&report);
-            })?;
+            let gate = serve_listener(
+                listener,
+                checked.proxy,
+                client_auth.as_ref(),
+                output.clone(),
+            )?;
             (vec![gate], Some(file), place)
         }
         Listen::Vsock(addr) => {
             let listener = VsockListener::bind(addr).map_err(|err| format!("{addr}: {err}"))?;
             let place = listener.local_addr()?.to_string();
-            let gate = gate::serve(listener, checked.proxy, move |report| {
-                output.report(&report);
-            })?;
+            let gate = serve_listener(
+                listener,
+                checked.proxy,
+                client_auth.as_ref(),
+                output.clone(),
+            )?;
             (vec![gate], None, place)
         }
     };
@@ -621,35 +688,44 @@ fn startup(
     Ok((
         Running {
             gates,
+            client_auth,
             socket,
             mode: checked.mode,
-            output,
+            output: output.clone(),
         },
         control,
+        output,
     ))
 }
 
 fn run_event_loop(
     signals: &OwnedFd,
-    control: Option<&ControlServer>,
+    mut control: Option<&mut ControlServer>,
     running: &mut Running,
     has_config_files: bool,
     args: &[OsString],
     vars: &[(OsString, OsString)],
     drain: &mut Option<Option<Duration>>,
 ) {
+    let mut ctl_revents: Vec<PollFlags> = Vec::new();
     loop {
-        let mut watch = Vec::with_capacity(2);
+        let extra = control.as_ref().map_or(0, |c| 1 + c.client_count());
+        let mut watch = Vec::with_capacity(1 + extra);
         watch.push(PollFd::new(signals, PollFlags::IN));
-        if let Some(ctl) = control {
-            watch.push(PollFd::new(ctl, PollFlags::IN));
+        if let Some(ctl) = control.as_deref() {
+            ctl.push_poll_fds(&mut watch);
         }
         match poll(&mut watch, None) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(_) => return,
         }
-        if !watch[0].revents().is_empty() {
+        let sig_ready = !watch[0].revents().is_empty();
+        ctl_revents.clear();
+        ctl_revents.extend(watch[1..].iter().map(PollFd::revents));
+        drop(watch);
+
+        if sig_ready {
             match read_signal(signals) {
                 Some(sig) if sig == libc::SIGHUP as u32 => {
                     if !has_config_files {
@@ -662,9 +738,8 @@ fn run_event_loop(
                 None => {}
             }
         }
-        if let Some(ctl) = control
-            && watch.get(1).is_some_and(|p| !p.revents().is_empty())
-            && let Action::Drain(timeout) = ctl.accept_and_serve(running)
+        if let Some(ctl) = control.as_deref_mut()
+            && let Action::Drain(timeout) = ctl.handle_events(&ctl_revents, running)
         {
             *drain = Some(timeout.or_else(|| drain.flatten()));
             return;
@@ -757,27 +832,13 @@ fn read_signal(signals: &OwnedFd) -> Option<u32> {
     }
 }
 
-/// Escapes a string for JSON output without pulling in `serde`.
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+fn notify_eventfd(fd: &OwnedFd) {
+    let one = 1u64.to_ne_bytes();
+    loop {
+        match rustix::io::write(fd, &one) {
+            Ok(_) | Err(Errno::AGAIN) => return,
+            Err(Errno::INTR) => {}
+            Err(_) => return,
         }
     }
-    out
-}
-
-/// Prints one line. A reader that has left is not an error.
-fn say(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
 }
