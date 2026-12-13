@@ -6,7 +6,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
-use wire::Keepalive;
+use wire::{EndReason, Keepalive};
 
 use crate::{DEFAULT_CONNECT_LIMIT, DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_LIMIT};
 
@@ -56,4 +56,30 @@ pub(crate) fn keepalive<'de, D: Deserializer<'de>>(data: D) -> Result<Option<Kee
         KeepaliveInput::Idle(idle) => Keepalive::from_idle(idle),
         KeepaliveInput::Full(full) => Keepalive::new(full.idle, full.interval, full.count),
     }))
+}
+
+/// Reads a kebab-case [`EndReason`].
+pub(crate) fn end_reason<'de, D: Deserializer<'de>>(data: D) -> Result<EndReason, D::Error> {
+    let text = String::deserialize(data)?;
+    match text.as_str() {
+        "eof" => Ok(EndReason::Eof),
+        "idle" => Ok(EndReason::Idle),
+        "max-duration" => Ok(EndReason::MaxDuration),
+        "max-bytes" => Ok(EndReason::MaxBytes),
+        "broken" => Ok(EndReason::Broken),
+        "closed" => Ok(EndReason::Closed),
+        "stopped" => Ok(EndReason::Stopped),
+        other => Err(serde::de::Error::unknown_variant(
+            other,
+            &[
+                "eof",
+                "idle",
+                "max-duration",
+                "max-bytes",
+                "broken",
+                "closed",
+                "stopped",
+            ],
+        )),
+    }
 }
