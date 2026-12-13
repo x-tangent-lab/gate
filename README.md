@@ -7,12 +7,13 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Serve any listening stream socket it is given — **TCP**, **Unix domain socket**, or **Linux `AF_VSOCK`** — in whatever network that socket lives, on `wire`'s `epoll` + `splice(2)` loop.
 - Serve three kinds of client on that same socket: HTTP `CONNECT host:port` (`HTTPS_PROXY`), plain HTTP forward-proxy requests (`GET http://example.com/`, `HTTP_PROXY`), and SOCKS 5 (`ALL_PROXY=socks5h://...`, auto-detected from the first byte).
 - Pass a plain-HTTP page request on to its server in origin form (with the path from the URL, `Host:` set strictly from the URL, proxy and `Connection`-nominated hop-by-hop headers stripped, and `Connection: close`), carrying one request per connection.
-- Decide each connection by validated **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and specific ports or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`Server::decide` / `serve_with` custom policy hook** in the library with optional per-connection transport overrides.
-- Look names up on its own side so clients need no name service.
-- Reach local or private addresses (`127.0.0.0/8`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/broadcast, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped forms) only when explicitly permitted by an IP or CIDR `allow` rule — never via `*` — and connect directly to the checked address.
-- Forward allowed connections through an upstream **HTTP** (`http://`, with optional Basic `Proxy-Authorization`) or **SOCKS 5** (`socks5h://` remote DNS or `socks5://` local DNS, with optional RFC 1929 auth) proxy when configured.
+- Decide each connection by validated, O(1)-indexed **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and single ports, inclusive port ranges `8000-8999`, or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`Policy` trait** (`Server::policy` / `Server::decide` / `serve_with`) with per-connection transport/routing `Overrides` (`idle_limit`, `max_duration`, `max_bytes`, `keepalive`, `source`, `through`) and optional post-DNS `check_resolved`.
+- Optionally authenticate clients via the **`Authenticator` trait** (`Server::authenticator` / `Server::authenticator_fn`) using HTTP Basic (`407 Proxy Authentication Required`) or SOCKS 5 RFC 1929 username/password auth, propagating `identity` to `Request` and `Report`.
+- Look names up on its own side so clients need no name service, or plug in a custom **`Dialer` trait** (`Server::dialer`, defaulting to `DirectDialer`) returning any `wire::Stream` (`TcpStream`, `UnixStream`, or `VsockStream`).
+- Reach local or private addresses (`127.0.0.0/8`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/broadcast, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped forms) only when explicitly permitted by an IP or CIDR `allow` rule (or `Policy::check_resolved`) — never via `*` — and connect directly to the checked address.
+- Forward allowed connections through an upstream **HTTP** (`http://`, `http+unix://`, `http+vsock://`, with optional Basic `Proxy-Authorization`) or **SOCKS 5** (`socks5h://` remote DNS or `socks5://` local DNS, plus `+unix://` and `+vsock://` transports, with optional RFC 1929 auth) proxy when configured.
 - Enforce concurrency (`max_connections`) and per-connection transport controls (`idle_limit`, `max_duration`, `max_bytes`, TCP `keepalive`, and outbound `source` IP).
-- Report rich connection lifecycle events (`connection`, `peer`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration, reason }`), isolate callback panics with `Server::on_server_event`, and expose live atomic `Stats`.
+- Report rich connection lifecycle events (`connection`, `peer`, `identity`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration, reason }`), isolate callback panics with `Server::on_server_event`, and expose live atomic `Stats`.
 - Control a running or draining gate from any thread via `Gate::handle()` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`), gracefully `drain(timeout)` active connections, or stop immediately on `Drop`.
 
 It is built on the `wire` crate, which serves sockets on `epoll` + `splice(2)`. `gate` adds what a proxy is: request parsing, policy/rule evaluation, dialing, protocol answers, and structured reporting.
@@ -22,7 +23,7 @@ It is built on the `wire` crate, which serves sockets on `epoll` + `splice(2)`. 
 - Terminate TLS or inspect payloads beyond the head of a plain-HTTP page request.
 - Carry UDP, or traffic of a program that does not speak HTTP proxy or SOCKS 5.
 - Check resolved IPs when delegating remote DNS to an `http://` or `socks5h://` upstream proxy (`socks5://` resolves locally and applies `deny` and local-address checks).
-- Authenticate SOCKS 5 clients, support SOCKS `BIND`/`UDP ASSOCIATE`, or speak SOCKS 4.
+- Support SOCKS `BIND` / `UDP ASSOCIATE`, GSSAPI / custom SOCKS auth methods beyond no-auth and RFC 1929 username/password, or speak SOCKS 4.
 
 ## What it must not know
 
@@ -53,7 +54,7 @@ gate --control /run/gate.ctl listen=./proxy.sock mode=0660
 - `workers`: independent `SO_REUSEPORT` `epoll` loops for a TCP listener (default `1`).
 - `mode`: octal permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket.
 - `[proxy]`:
-  - `allow`: list of allowed rules (`"example.com:443"`, `"*.example.com:*"`, `"192.0.2.7:443"`, `"[2001:db8::7]:443"`, `"10.0.0.0/8:443"`, `"[fc00::/7]:*"`, `"*:443"`, `"*:*"`). Default `[]`.
+  - `allow`: list of allowed rules (`"example.com:443"`, `"example.com:8000-8999"`, `"*.example.com:*"`, `"192.0.2.7:443"`, `"[2001:db8::7]:443"`, `"10.0.0.0/8:443"`, `"[fc00::/7]:*"`, `"*:443"`, `"*:*"`). Default `[]`.
   - `deny`: list of denied rules (always overrides `allow`, both on requested hosts and resolved IPs). Default `[]`.
   - `request_limit`: whole-request timeout (default `"10s"`).
   - `connect_limit`: per-address connect timeout (default `"10s"`).
@@ -63,7 +64,7 @@ gate --control /run/gate.ctl listen=./proxy.sock mode=0660
   - `max_bytes`: cumulative byte cap across both directions per connection (optional).
   - `keepalive`: TCP keepalive idle duration (`Keepalive::from_idle`, optional).
   - `source`: local IP address to bind outbound TCP connections to (optional).
-  - `through`: upstream proxy (`"[http://|socks5h://|socks5://][user:pass@]host:port"`, optional).
+  - `through`: upstream proxy (`"[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>"`, optional).
   - `through_username` / `through_password`: separate upstream credentials (`through_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__THROUGH_PASSWORD`).
 
 **Signals & live control**

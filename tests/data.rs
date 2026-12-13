@@ -30,6 +30,7 @@ fn what_is_written_as_data_is_read_back_the_same() {
     let rule = |text: &str| text.parse::<Rule>().unwrap();
     let allow = vec![
         rule("example.com:443"),
+        rule("example.com:8000-8999"),
         rule("*.example.com:*"),
         rule("[2001:db8::7]:443"),
         rule("192.0.2.7:80"),
@@ -42,6 +43,17 @@ fn what_is_written_as_data_is_read_back_the_same() {
         .with_credentials(Credentials::new("alice", "secret").unwrap());
     // Credentials redact passwords in Debug output.
     assert!(!format!("{upstream:?}").contains("secret"));
+
+    // Unix and AF_VSOCK upstreams also round-trip via serde.
+    for text in [
+        "http+unix:///run/gate.sock",
+        "socks5h+unix://alice:secret@/run/gate.sock",
+        "http+vsock://2:3128",
+        "socks5+vsock://bob:pw@1:1080",
+    ] {
+        let up: Upstream = text.parse().unwrap();
+        assert_eq!(again(&up), up, "{text}");
+    }
 
     let limited = Proxy::new()
         .allow(allow)
@@ -100,20 +112,22 @@ fn what_is_written_as_data_is_read_back_the_same() {
     }
 
     let fixtures = [
-        r#"{"connection":1,"peer":"127.0.0.1:1234","protocol":"http-connect","destination":"example.org:443","event":{"allowed":{"resolved":"192.0.2.7"}}}"#,
+        r#"{"connection":1,"peer":"127.0.0.1:1234","identity":"alice","protocol":"http-connect","destination":"example.org:443","event":{"allowed":{"resolved":"192.0.2.7"}}}"#,
         r#"{"connection":2,"peer":null,"protocol":"http","destination":"example.org:80","event":{"allowed":{"resolved":null}}}"#,
         r#"{"connection":3,"peer":"127.0.0.1:1234","protocol":"socks5","destination":null,"event":{"refused":"unreadable"}}"#,
-        r#"{"connection":4,"peer":null,"protocol":"http","destination":null,"event":{"refused":"not-a-tunnel"}}"#,
-        r#"{"connection":5,"peer":null,"protocol":"http-connect","destination":"example.org:443","event":{"refused":"not-listed"}}"#,
-        r#"{"connection":6,"peer":null,"protocol":"socks5","destination":"example.org:22","event":{"refused":"denied"}}"#,
-        r#"{"connection":7,"peer":null,"protocol":"http-connect","destination":"localhost:443","event":{"refused":"local"}}"#,
-        r#"{"connection":8,"peer":null,"protocol":"http-connect","destination":"example.org:443","event":{"refused":{"unreachable":"connection refused"}}}"#,
+        r#"{"connection":4,"peer":null,"protocol":"http-connect","destination":"example.org:443","event":{"refused":"auth-required"}}"#,
+        r#"{"connection":5,"peer":null,"protocol":"http","destination":null,"event":{"refused":"not-a-tunnel"}}"#,
+        r#"{"connection":6,"peer":null,"protocol":"http-connect","destination":"example.org:443","event":{"refused":"not-listed"}}"#,
+        r#"{"connection":7,"peer":null,"identity":"bob","protocol":"socks5","destination":"example.org:22","event":{"refused":"denied"}}"#,
+        r#"{"connection":8,"peer":null,"protocol":"http-connect","destination":"localhost:443","event":{"refused":"local"}}"#,
+        r#"{"connection":9,"peer":null,"protocol":"http-connect","destination":"example.org:443","event":{"refused":{"unreachable":"connection refused"}}}"#,
     ];
     for fixture in fixtures {
         let parsed: Report = serde_json::from_str(fixture).unwrap();
         let read = again(&parsed);
         assert_eq!(read.to_string(), parsed.to_string());
         assert_eq!(read.peer, parsed.peer);
+        assert_eq!(read.identity, parsed.identity);
         assert_eq!(read.protocol, parsed.protocol);
         assert_eq!(read.destination, parsed.destination);
     }

@@ -10,12 +10,13 @@ What it does:
 
 - Serves a listening stream socket that it is given as a proxy (TCP, Unix domain socket, or Linux `AF_VSOCK`), in whatever network that socket lives.
 - Serves three kinds of client on that one socket: one that asks to connect with `CONNECT host:port`, one that asks for a page over plain HTTP by the address of the page, and one that speaks SOCKS 5.
-- Lets a connection through when permitted by its `allow`/`deny` rules (or a caller's custom policy hook in the library), and refuses everything else.
-- Looks names up on its own side, so the client needs no name service.
-- Reaches an address on this machine or on a private network only when an explicit IP or CIDR `allow` rule matches it (or when a custom policy explicitly allows that requested IP).
+- Optionally authenticates proxy clients via `Authenticator` (HTTP Basic `407 Proxy Authentication Required` and SOCKS 5 RFC 1929 username/password), propagating `identity` to `Request` and `Report`.
+- Lets a connection through when permitted by its O(1)-indexed `allow`/`deny` `RuleSet` (including inclusive port ranges `start-end`) or a caller's `Policy` (with per-connection `Overrides` for limits, `source`, and `through`, plus optional `check_resolved`), and refuses everything else.
+- Looks names up on its own side (or via a caller-supplied `Dialer` returning any `wire::Stream`: TCP, Unix, or `AF_VSOCK`), so the client needs no name service.
+- Reaches an address on this machine or on a private network only when an explicit IP or CIDR `allow` rule matches it (or when a custom `Policy` explicitly allows that requested IP or resolved IP).
 - Copies the bytes both ways as they are.
-- Tells the caller what happens to each connection, including peer address, protocol, resolved IP, byte counts, and duration.
-- Goes out through another HTTP or SOCKS 5 proxy (with optional authentication) when told of one.
+- Tells the caller what happens to each connection, including peer address, authenticated identity, protocol, resolved IP, byte counts, duration, and end reason.
+- Goes out through another HTTP or SOCKS 5 proxy over TCP, Unix domain socket, or Linux `AF_VSOCK` (with optional authentication) when told of one.
 - Takes new `allow` / `deny` rules while it serves.
 - Stops when the caller drops it.
 - Is a library, and a root command configured via `clic` 2.1 (`.toml`/`.json` files, `GATE_*` env vars, and CLI flags/key=value overrides).
@@ -27,7 +28,7 @@ What it does not do:
 - Read what a connection carries, beyond the head of a request for a page. Encryption stays between the client and its destination.
 - Carry UDP, or the traffic of a program that does not use a proxy.
 - Check which address a name leads to when it goes out through an `http://` or `socks5h://` upstream proxy, which is the one that looks the name up (`socks5://` resolves locally and checks local-address and `deny` rules first).
-- Ask a client of SOCKS who it is, listen for a connection on its behalf, or speak an earlier version of SOCKS.
+- Support SOCKS `BIND` / `UDP ASSOCIATE`, GSSAPI / custom SOCKS auth methods beyond no-auth and RFC 1929 username/password, or speak an earlier version of SOCKS.
 
 What it must not know:
 
@@ -99,27 +100,31 @@ What it must not know:
 
 ### A client of SOCKS 5
 
-- The gate speaks version 5 of SOCKS (RFC 1928).
-- The client first offers the ways it has to say who it is. The gate takes one way only, the one that asks for nothing. It answers with the bytes 5 and 0, and reads the request.
-- A client that does not offer that way is answered with the bytes 5 and `0xff` and closed immediately (RFC 1928 §3).
+- The gate speaks version 5 of SOCKS (RFC 1928), plus optional username/password authentication (RFC 1929) when an `Authenticator` is installed.
+- Without an `Authenticator`, the gate requires method `0x00` (no authentication), answers `[5, 0]`, or answers `[5, 0xff]` and closes immediately (RFC 1928 §3).
+- With an `Authenticator`, the gate requires method `0x02` (RFC 1929 username/password): clients that do not offer `0x02` receive `[5, 0xff]` and close with `Refusal::AuthRequired`; clients offering `0x02` send RFC 1929 credentials within `request_limit` and receive `[1, 0]` on acceptance (attaching `identity`) or `[1, 1]` and immediate close with `Refusal::AuthRequired` on rejection.
 - The request names its destination by an IPv4 address, by an IPv6 address, or by a name. A name is read as one of HTTP is: the same characters, at most 253 of them, put in lower case.
 - Of what a client can ask for, the gate does one thing: connect. A request for anything else, such as to listen for a connection, is refused as one that names no destination.
 - A request with another version, another kind of address, a name that is not one, or the port 0 cannot be read.
-- The offer and the request together come within `request_limit`.
-- The destination is judged by the same list as one of HTTP.
+- The offer, optional authentication, and the request together come within `request_limit`.
+- The destination is judged by the same list and policy as one of HTTP.
 - An answer to a request is ten bytes: the version, the reply, and an address and a port that are left empty. They stand for the address the gate connected from, which no client needs.
 
 ### Destinations, rules, and upstream proxies as text
 
 - A concrete `Destination` is a validated host (domain name, IPv4, or bracketed IPv6) and a port from 1 to 65535 (`example.com:443`, `[2001:db8::7]:443`). Wildcards and port `0` are rejected (`NotADestination`).
-- A `Rule` in `allow` or `deny` is a validated target (`example.com`, `*.example.com`, `192.0.2.7`, `[2001:db8::7]`, `10.0.0.0/8`, `[fc00::/7]`, or `*`) and a port from 1 to 65535 or `*` (`EVERY_PORT = 0`). Malformed patterns (`*example.com`, `*.`, `*.0.0.1`, paths, invalid CIDRs) are rejected at parse time (`NotARule`).
-- An `Upstream` (`through`) is `[http://|socks5h://|socks5://][user:pass@]host:port` targeting a concrete `Destination` (wildcards and port 0 are rejected with `NotAnUpstream`). `Credentials` redact their password in `Debug` output.
+- A `PortSpec` is a single port (`443`), an inclusive range (`8000-8999`, rejecting `0` or `start > end`, canonicalizing `p-p` to `p`), or `*` (`PortSpec::ANY`; `EVERY_PORT = 0` converts to `PortSpec::ANY`).
+- A `Rule` in `allow` or `deny` is a validated target (`example.com`, `*.example.com`, `192.0.2.7`, `[2001:db8::7]`, `10.0.0.0/8`, `[fc00::/7]`, or `*`) and a `PortSpec`. Malformed patterns (`*example.com`, `*.`, `*.0.0.1`, paths, invalid CIDRs, inverted/zero port ranges) are rejected at parse time (`NotARule`).
+- An `Upstream` (`through`) is `[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>` targeting a concrete TCP `Destination`, a Unix socket path (starting with `/`, `./`, or `../`), or a concrete Linux `AF_VSOCK` `<cid>:<port>` (rejecting wildcards and port `0` with `NotAnUpstream`). `Credentials` redact their password in `Debug` output.
 
-### Rules and custom policy
+### Rules, custom policy, authentication, and custom dialers
 
-- A gate has compiled `allow` and `deny` lists (`Rule`). `deny` always wins over `allow`, checked both on the requested destination and on resolved IPs (for direct connections and `socks5://` upstreams).
+- A gate has a compiled, O(1)-indexed `RuleSet` (`allow`/`deny` with deny precedence, hash-indexed on exact names, dot-walked subdomains, and exact IPs). `RuleSet`, `Verdict`, and `is_local` are public for reuse inside custom `Policy` implementations.
+- `deny` always wins over `allow`, checked both on the requested destination and on resolved IPs (for direct connections and `socks5://` upstreams).
 - In `allow`, `*` matches every domain name and every non-local IP address, never local addresses; explicit IP and CIDR entries match local addresses they cover. In `deny`, `*` matches every host including local addresses.
-- With `serve_with`, a caller provides a synchronous decision callback receiving `(connection, peer, protocol, destination)` that returns `Decision::Allow`, `Decision::AllowWith(Overrides)`, `Decision::Refuse(Refusal)`, or `Decision::Defer` (falling through to `allow`/`deny`). Even when custom policy returns `Allow` for a hostname, post-DNS local-address protection still applies unless the client requested that IP directly or `allow` explicitly covers it.
+- With `Server::authenticator` / `Server::authenticator_fn`, HTTP clients must supply a single valid `Proxy-Authorization: Basic <base64>` header (always stripped before forwarding plain HTTP; missing/invalid yields `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="gate"`), and SOCKS 5 clients must complete RFC 1929 authentication. Accepted `identity` values are attached to `Request` and `Report`.
+- With `Server::policy` (or `Server::decide` / `serve_with`), a caller provides a `Policy` receiving `Request` (`connection`, `peer`, `identity`, `protocol`, `destination`) returning `Decision::Allow`, `Decision::AllowWith(Overrides)` (including per-connection `source` and `through` overrides), `Decision::Refuse(Refusal)`, or `Decision::Defer`. `Policy::check_resolved` optionally inspects, allows (`Some(true)`), or vetoes (`Some(false)` -> `Refusal::Denied`) each resolved IP before dialing.
+- With `Server::dialer`, a caller can replace `DirectDialer` with a custom `Dialer` receiving `DialContext` (including `check_address` and `is_stopping`) and returning `Dialed` with any `Outbound` (`Tcp`, `Unix`, or `Vsock`) plus optional `resolved` IP and `prepend_to_client` bytes.
 
 ### Local addresses
 
@@ -141,17 +146,19 @@ What it must not know:
 
 ### Going out through another proxy
 
-- With `through` (`Upstream`), the gate connects to no destination itself. It forwards allowed connections through an upstream HTTP (`http://` or bare `host:port`) or SOCKS 5 (`socks5h://` or `socks5://`) proxy, with optional username/password authentication (HTTP Basic `Proxy-Authorization` or SOCKS 5 RFC 1929).
+- With `through` (`Upstream`), the gate connects to no destination itself. It forwards allowed connections through an upstream HTTP (`http://`, `http+unix://`, `http+vsock://`, or bare `host:port`) or SOCKS 5 (`socks5h://`, `socks5://`, plus `+unix://` and `+vsock://`) proxy, with optional username/password authentication (HTTP Basic `Proxy-Authorization` or SOCKS 5 RFC 1929).
 - Policy and rules decide first. Refused requests never reach the upstream proxy.
-- For `http://`: `CONNECT` requests (from HTTP `CONNECT` or SOCKS 5 clients) send `CONNECT` (plus Basic `Proxy-Authorization` if configured) and require an `HTTP/1.0` or `HTTP/1.1` `2xx` status line. Plain-HTTP page requests go on in proxy form (with Basic `Proxy-Authorization` injected if configured).
-- For `socks5h://`: opens a SOCKS 5 `CONNECT` tunnel passing domain names remotely (ATYP=3); plain-HTTP page requests are then written in origin form over the tunnel.
-- For `socks5://`: resolves names locally first (applying post-DNS `deny` and local-address checks) and opens a SOCKS 5 `CONNECT` tunnel to the checked IP address (ATYP=1/4).
+- Upstream handshakes run through `Buffered` over TCP, Unix, and `AF_VSOCK`, handing any trailing bytes read past the upstream reply (such as a server-first banner) to `wire::Connection::prepend_to_client` so nothing is lost on any transport.
+- For HTTP upstreams: `CONNECT` requests (from HTTP `CONNECT` or SOCKS 5 clients) send `CONNECT` (plus Basic `Proxy-Authorization` if configured) and require an `HTTP/1.0` or `HTTP/1.1` `2xx` status line. Plain-HTTP page requests go on in proxy form (with Basic `Proxy-Authorization` injected if configured).
+- For `socks5h` upstreams: opens a SOCKS 5 `CONNECT` tunnel passing domain names remotely (ATYP=3); plain-HTTP page requests are then written in origin form over the tunnel.
+- For `socks5` upstreams: resolves names locally first (applying post-DNS `Policy::check_resolved`, `deny`, and local-address checks) and opens a SOCKS 5 `CONNECT` tunnel to the checked IP address (ATYP=1/4).
 
 ### What a client is told
 
 | What happened | The `Refusal` | Answer of HTTP | Reply of SOCKS | In a line |
 |---|---|---|---|---|
 | The request cannot be read, or does not come in time | `Unreadable` | `HTTP/1.1 400 Bad Request` | 1 | `unreadable request` |
+| Client authentication is missing or rejected | `AuthRequired` | `HTTP/1.1 407 Proxy Authentication Required`, with `Proxy-Authenticate: Basic realm="gate"` | `[5, 0xff]` / `[1, 1]` (or 2 if policy-refused) | `authentication required` |
 | The request names no destination | `NotATunnel` | `HTTP/1.1 405 Method Not Allowed`, with `Allow: CONNECT` | 7 | `not a request for a destination` |
 | The destination is not on the allow list | `NotListed` | `HTTP/1.1 403 Forbidden` | 2 | `not listed` |
 | The destination is explicitly denied by `deny` or custom policy | `Denied` | `HTTP/1.1 403 Forbidden` | 2 | `denied` |
@@ -319,6 +326,7 @@ The tests need no internet: proxies, destinations, and mock upstreams run on loo
 
 ## Decisions
 
+- **Extensible `Policy`, `Dialer`, `Authenticator`, public indexed `RuleSet`, port ranges, and Unix/`AF_VSOCK` upstreams.** On 13 December 2026 the owner approved adding the `v1.0.0` extensibility layer: `PortSpec` inclusive port ranges (`start-end`), public O(1)-indexed `RuleSet` / `Verdict` / `is_local`, the `Policy` trait (`decide` + `check_resolved`) with per-connection `Overrides::{source,through}`, the `Dialer` trait (`DirectDialer`, `DialContext`, `Dialed`, `Outbound` across TCP/Unix/`AF_VSOCK`), optional client authentication via `Authenticator` (HTTP `407` Basic + SOCKS 5 RFC 1929, attaching `identity` to `Request` and `Report`), and Unix (`+unix://`) / Linux `AF_VSOCK` (`+vsock://`) upstream proxies using `Buffered` + `wire::Connection::prepend_to_client` (eliminating `TcpStream::peek`).
 - **SemVer-stable `v1.0.0` API surface, `Server`, `Handle`, `EndReason`, panic isolation, and `default = []`.** On 13 December 2026 the owner approved preparing `gate` for `v1.0.0`: making `default = []` (library-only by default, matching `wire`), sealing `Destination`/`Rule`/`Credentials`/`Upstream` fields behind validated constructors and getters, marking extensible structs/enums/struct-variants `#[non_exhaustive]` with fluent builders on `Proxy` and `Overrides`, adding `Server` builder with `ServerEvent` forwarding and panic isolation on `decide` and `report` callbacks, exposing `Gate::handle() -> Handle` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`) and `Gate::close`, and surfacing `wire::EndReason` on `Event::Ended`.
 - **Update dependencies to `wire` `v1.1.1`, `clic` `v2.1.0`, and latest crates.io patches.** On 13 December 2026 the owner requested updating dependencies: `wire` moved from `v0.2.0` to `v1.1.1` (adopting `wire::Config`, root `wire::Keepalive`, and `wire::Ended` in `on_end`), `clic` moved from `v1.1.0` to `v2.1.0` (dropping redundant `#[clic(default)]` on the nested `proxy` struct), and `serde`/`serde_json`/transitive lockfile entries moved to their latest compatible versions.
 - **Upgrade CLI to `clic` `v1.1.0` root command, `SIGHUP` reload, `--control`, and `v0.2.0`.** On 7 December 2026 the owner approved upgrading the `gate` binary to a `clic` 1.1 root command (removing `serde` from `command`), replacing 1s file polling with `SIGHUP` config-file reload, adding `signalfd` + `--drain`, `-q`/`--format json`, `--control <path>`, TCP `workers`, Unix `mode`, `vsock://`, `through_username`/`through_password` (`clic::Secret`), expanding CI to test feature combinations, and releasing `v0.2.0`.
