@@ -53,7 +53,6 @@ struct Cli {
     /// Octal permission mode for a listening Unix socket (e.g. `"0660"`).
     mode: Option<FileMode>,
     /// Proxy rules, limits, and optional upstream proxy.
-    #[clic(default)]
     proxy: ProxyArgs,
 }
 
@@ -89,26 +88,6 @@ struct ProxyArgs {
     through_username: Option<String>,
     /// Password for the upstream proxy (redacted in `--print-config`).
     through_password: Option<Secret<String>>,
-}
-
-impl Default for ProxyArgs {
-    fn default() -> ProxyArgs {
-        ProxyArgs {
-            allow: Vec::new(),
-            deny: Vec::new(),
-            request_limit: None,
-            connect_limit: None,
-            max_connections: Proxy::default().max_connections,
-            idle_limit: None,
-            max_duration: None,
-            max_bytes: None,
-            keepalive: None,
-            source: None,
-            through: None,
-            through_username: None,
-            through_password: None,
-        }
-    }
 }
 
 /// A validated allow/deny rule wrapper for `clic`.

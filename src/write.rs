@@ -5,7 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
-use wire::tcp::Keepalive;
+use wire::Keepalive;
 
 /// An error, as what it says.
 pub(crate) fn error<S: Serializer>(error: &io::Error, data: S) -> Result<S::Ok, S::Error> {

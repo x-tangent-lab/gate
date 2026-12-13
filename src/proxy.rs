@@ -8,7 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use wire::tcp::{self, Keepalive};
+use wire::Keepalive;
+use wire::tcp;
 use wire::vsock::VsockStream;
 
 use crate::allow::{self, RuleSet, Verdict};
