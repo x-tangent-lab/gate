@@ -35,18 +35,19 @@ The crate is a library and a root command configured via `clic` 2.1 (`overrides 
 
 ```text
 gate -c gate.toml
-gate -c gate.toml --proxy.idle-limit 5m --format json --drain 5s
-gate listen=127.0.0.1:3128 'proxy.allow=["example.com:443"]'
-gate --control /run/gate.ctl listen=./proxy.sock mode=0660
+gate -c gate.toml --proxy.idle-limit 5m --format json -d 5s
+gate -l 127.0.0.1:3128 -a '["example.com:443"]'
+gate --control /run/gate.ctl -l ./proxy.sock mode=0660
 ```
 
 **Global options**
 
 - `-q`, `--quiet`: suppress normal stdout event lines.
-- `--format text|json`: plain-text lines (`text`, default) or NDJSON event objects (`json`).
-- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and wait up to `<duration>` for active connections to finish before force-closing.
-- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `rules`, `allow`, `deny`, `stats`, and `drain` commands.
-- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
+- `--format text|json`: plain-text lines (`text`, default) or NDJSON event objects (`json`). Stdout is written on a dedicated thread with a bounded 4,096-line queue so a stalled stdout pipe never blocks connections (overflow lines are counted and reported via `dropped N lines` / `{"event":"dropped","count":N}`).
+- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and wait up to `<duration>` for active connections to finish before force-closing; a second `SIGINT`/`SIGTERM` escalates immediately via `Handle::stop()` while still flushing final reports and cleaning up sockets.
+- `--control <path>`: bind an owner-only (`0o600`) non-blocking multiplexed Unix control socket (up to 64 concurrent clients) for live `rules`, `allow`, `deny`, `stats`, `close`, and `drain` commands.
+- Short shortcuts: `-l`/`--listen`, `-w`/`--workers`, `-d`/`--drain`, `-a`/`--allow` (remapped to `proxy.allow`).
+- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password` and `client_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 
 **Configuration keys**
 
@@ -66,16 +67,18 @@ gate --control /run/gate.ctl listen=./proxy.sock mode=0660
   - `source`: local IP address to bind outbound TCP connections to (optional).
   - `through`: upstream proxy (`"[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>"`, optional).
   - `through_username` / `through_password`: separate upstream credentials (`through_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__THROUGH_PASSWORD`).
+  - `client_username` / `client_password`: require clients to authenticate via HTTP Basic (`407`) or SOCKS 5 RFC 1929 (`client_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__CLIENT_PASSWORD`; rotatable via `SIGHUP`).
 
 **Signals & live control**
 
-- **`SIGINT` / `SIGTERM`**: stop cleanly (draining up to `--drain` if set), flush all final `ended` reports, remove Unix socket files created by the process, and exit `0`.
-- **`SIGHUP`**: reload `-c`/`--config` files (with startup env/CLI overrides) to swap `allow`/`deny` rules and Unix socket `mode` in place without ending active connections, printing `reloaded` (or logging `reload failed` while keeping existing rules active). Ignored with a notice when started without config files.
+- **`SIGINT` / `SIGTERM`**: stop cleanly (draining up to `--drain` if set; a second `SIGINT`/`SIGTERM` escalates an active drain immediately), flush all final `ended` reports, remove Unix socket files created by the process, and exit `0`.
+- **`SIGHUP`**: reload `-c`/`--config` files (with startup env/CLI overrides) to swap `allow`/`deny` rules, rotate `client_username`/`client_password`, and update Unix socket `mode` in place without ending active connections, printing `reloaded` (or logging `reload failed` while keeping existing rules active). Ignored with a notice when started without config files.
 - **`--control <path>` line protocol**:
   - `rules` → `ok <allow_count> <deny_count>` followed by `allow <rule>` and `deny <rule>` lines
   - `allow [<rule>...]` → `ok <count>` or `err <reason>`
   - `deny [<rule>...]` → `ok <count>` or `err <reason>`
   - `stats` → `ok active=<n> accepted=<n> joined=<n> sent=<n> received=<n>`
+  - `close <connection>` → `ok <connection>` or `err <reason>` (evicts one connection with `reason: "closed"`)
   - `drain [<duration>]` → `ok draining` and graceful shutdown
 
 **In a build**, no optional features are enabled by default (`default = []`), so library consumers depend on `wire` alone. Build the `gate` binary with `--features command` (`clic`, `humantime`, `libc`, `rustix`, no `serde`). The optional `serde` feature enables serialization/deserialization of `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report`.

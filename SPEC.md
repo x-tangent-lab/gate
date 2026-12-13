@@ -252,10 +252,11 @@ Root command driven by `clic` 2.1 (`#[derive(Clic)]`, `overrides = "both"`).
 **Global options**
 
 - `-q`, `--quiet`: suppress normal stdout event lines (`clic::Verbosity`).
-- `--format text|json`: plain-text lines (default) or NDJSON event objects (`clic::Format`).
-- `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active ones finish up to `<duration>` before force-closing.
-- `--control <path>`: bind an owner-only (`0o600`) Unix control socket for live `rules`, `allow`, `deny`, `stats`, and `drain` commands.
-- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (`.toml` or `.json`, repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
+- `--format text|json`: plain-text lines (default) or NDJSON event objects (`clic::Format`), emitted over a dedicated non-blocking writer thread (`src/output.rs`, 4,096-line bounded queue with `dropped` notices and 250ms bounded shutdown flush).
+- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and let active ones finish up to `<duration>` before force-closing; a second `SIGINT`/`SIGTERM` escalates immediately via `Handle::stop()`.
+- `--control <path>`: bind an owner-only (`0o600`) non-blocking multiplexed Unix control socket (up to 64 concurrent clients, 8 KiB line cap, 256 KiB per-client output buffer cap) for live `rules`, `allow`, `deny`, `stats`, `close`, and `drain` commands.
+- Short CLI shortcuts: `-l`/`--listen`, `-w`/`--workers`, `-d`/`--drain`, `-a`/`--allow` (remapped to `proxy.allow`).
+- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (`.toml` or `.json`, repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password` and `client_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
 
 **Listener & `[proxy]` keys**
 
@@ -277,12 +278,14 @@ Root command driven by `clic` 2.1 (`#[derive(Clic)]`, `overrides = "both"`).
 | `through` | `[proxy]` | upstream | none | Upstream proxy (`[http://|socks5h://|socks5://][user:pass@]host:port`) |
 | `through_username` | `[proxy]` | text | none | Upstream username (mutually exclusive with embedded URL credentials) |
 | `through_password` | `[proxy]` | secret | none | Upstream password (`clic::Secret`, redacted in `--print-config`) |
+| `client_username` | `[proxy]` | text | none | Required client auth username (HTTP Basic & SOCKS 5 RFC 1929) |
+| `client_password` | `[proxy]` | secret | none | Required client auth password (`clic::Secret`, redacted in `--print-config`) |
 
 **Signals, live reload (`SIGHUP`), and `--control`**
 
-- `SIGINT`/`SIGTERM` are received on the main thread via `signalfd` (blocked before worker threads spawn). The command drains up to `--drain` (or stops immediately via `Drop`), flushes all final `ended` reports, removes created Unix sockets (verified by `(dev, ino)`), and exits `0`.
-- `SIGHUP` reloads `-c`/`--config` files only (with startup env and CLI overrides), atomically swaps `allow`/`deny` rules across all workers, updates Unix socket `mode` in place if changed, and prints `reloaded` (or `{"event":"reloaded"}`). Invalid configs log `reload failed` to `stderr` without altering active rules. If started without `-c` config files, `SIGHUP` logs `gate: SIGHUP ignored: no config file was given` and changes nothing.
-- `--control <path>` runs on the main thread's `poll` loop alongside `signalfd` with `0o600` permissions, a 2-second client timeout, an 8192-byte line limit, and inode-checked cleanup on exit. Supports `rules`, `allow [<rule>...]`, `deny [<rule>...]`, `stats`, and `drain [<duration>]`.
+- `SIGINT`/`SIGTERM` are received on the main thread via `signalfd` (blocked before worker or output threads spawn). When draining (`--drain` or control `drain`), draining runs on background threads signaling an `eventfd` while the main thread continues polling `signalfd`; a second `SIGINT`/`SIGTERM` escalates immediately via `Handle::stop()`. All final `ended` reports flush to `Output` (bounded at 250ms), created Unix sockets are unlinked after `(dev, ino)` verification, and the process exits `0`.
+- `SIGHUP` reloads `-c`/`--config` files only (with startup env and CLI overrides), atomically swaps `allow`/`deny` rules across all workers, rotates `client_username`/`client_password` in place when client auth was enabled at startup, updates Unix socket `mode` in place if changed, and prints `reloaded` (or `{"event":"reloaded"}`). Invalid configs log `reload failed` to `stderr` without altering active rules. If started without `-c` config files, `SIGHUP` logs `gate: SIGHUP ignored: no config file was given` and changes nothing.
+- `--control <path>` runs non-blockingly on the main thread's `poll` loop alongside `signalfd` with `0o600` permissions, up to 64 concurrent clients, an 8192-byte line limit, a 256 KiB per-client output buffer cap, and inode-checked cleanup on exit. Supports `rules`, `allow [<rule>...]`, `deny [<rule>...]`, `stats`, `close <connection>`, and `drain [<duration>]`.
 - Validation errors and bind failures exit `1` without serving; CLI usage errors exit `2`.
 
 **Examples**
@@ -309,8 +312,9 @@ The two worked examples (TOML files, shell commands, and folded library code) li
 - `src/socks.rs`: SOCKS 5 server (RFC 1928) and upstream client (`socks5h://`/`socks5://` with optional RFC 1929 auth).
 - `src/proxy.rs`: transport-agnostic buffered stream reader, protocol detection, custom policy invocation, dialing (direct with local-IP/deny checks or via upstream), and handoff preparation.
 - `src/read.rs` / `src/write.rs`: `serde`-only helpers (proxy defaults, keepalive shorthand/full form, `io::Error` text round-trip).
-- `src/main.rs`: root `gate` binary driven by `clic` 2.1 (`Verbosity`, `Format`, `--drain`, `--control`, `SIGHUP`, `signalfd`, TCP `workers`, Unix `mode`, `vsock://`).
-- `src/control.rs`: CLI-only `0o600` Unix control socket server (`rules`, `allow`, `deny`, `stats`, `drain`).
+- `src/main.rs`: root `gate` binary driven by `clic` 2.1 (`Verbosity`, `Format`, `-l`/`-w`/`-d`/`-a` shortcuts, `proxy.client_username`/`client_password`, `SIGHUP`, `signalfd` + two-stage drain escalation, TCP `workers`, Unix `mode`, `vsock://`).
+- `src/output.rs`: CLI-only bounded non-blocking stdout writer thread (4,096-line queue, overflow `dropped` notices, 250ms bounded shutdown flush, text and JSON formatting).
+- `src/control.rs`: CLI-only `0o600` non-blocking multiplexed Unix control socket server (up to 64 clients, `rules`, `allow`, `deny`, `stats`, `close`, `drain`).
 - `tests/`: `gate.rs` (library integration tests), `command.rs` (CLI integration tests), `data.rs` (`serde` round-trip tests), and `trial/mod.rs` (child process harness with signal support).
 
 ## Tests
@@ -326,6 +330,7 @@ The tests need no internet: proxies, destinations, and mock upstreams run on loo
 
 ## Decisions
 
+- **Hardened CLI daemon (`src/output.rs`, multiplexed `src/control.rs`, two-stage drain, client auth, short flags, `AGENTS.md`).** On 13 December 2026 the owner approved hardening the `gate` binary to match `wire` `v1.1.1`: moving stdout writing onto a dedicated bounded non-blocking thread (`4096` lines, overflow `dropped` notices, 250ms shutdown flush), replacing blocking per-client control handling with a multiplexed non-blocking server (64 concurrent clients, 256 KiB output buffer cap, new `close <connection>` command), adding two-stage `SIGINT`/`SIGTERM` drain escalation via `Handle::stop()`, adding `clic` 2.1 short flags (`-l`, `-w`, `-d`, `-a`), adding CLI client auth (`proxy.client_username`/`client_password`), and aligning `AGENTS.md` with `wire`.
 - **Extensible `Policy`, `Dialer`, `Authenticator`, public indexed `RuleSet`, port ranges, and Unix/`AF_VSOCK` upstreams.** On 13 December 2026 the owner approved adding the `v1.0.0` extensibility layer: `PortSpec` inclusive port ranges (`start-end`), public O(1)-indexed `RuleSet` / `Verdict` / `is_local`, the `Policy` trait (`decide` + `check_resolved`) with per-connection `Overrides::{source,through}`, the `Dialer` trait (`DirectDialer`, `DialContext`, `Dialed`, `Outbound` across TCP/Unix/`AF_VSOCK`), optional client authentication via `Authenticator` (HTTP `407` Basic + SOCKS 5 RFC 1929, attaching `identity` to `Request` and `Report`), and Unix (`+unix://`) / Linux `AF_VSOCK` (`+vsock://`) upstream proxies using `Buffered` + `wire::Connection::prepend_to_client` (eliminating `TcpStream::peek`).
 - **SemVer-stable `v1.0.0` API surface, `Server`, `Handle`, `EndReason`, panic isolation, and `default = []`.** On 13 December 2026 the owner approved preparing `gate` for `v1.0.0`: making `default = []` (library-only by default, matching `wire`), sealing `Destination`/`Rule`/`Credentials`/`Upstream` fields behind validated constructors and getters, marking extensible structs/enums/struct-variants `#[non_exhaustive]` with fluent builders on `Proxy` and `Overrides`, adding `Server` builder with `ServerEvent` forwarding and panic isolation on `decide` and `report` callbacks, exposing `Gate::handle() -> Handle` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`) and `Gate::close`, and surfacing `wire::EndReason` on `Event::Ended`.
 - **Update dependencies to `wire` `v1.1.1`, `clic` `v2.1.0`, and latest crates.io patches.** On 13 December 2026 the owner requested updating dependencies: `wire` moved from `v0.2.0` to `v1.1.1` (adopting `wire::Config`, root `wire::Keepalive`, and `wire::Ended` in `on_end`), `clic` moved from `v1.1.0` to `v2.1.0` (dropping redundant `#[clic(default)]` on the nested `proxy` struct), and `serde`/`serde_json`/transitive lockfile entries moved to their latest compatible versions.
