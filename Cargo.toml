@@ -20,11 +20,11 @@ serde_json = "1.0.157"
 wire = { git = "ssh://git@github.com/x-tangent-lab/wire.git", tag = "v1.1.1", default-features = false }
 
 [features]
-default = ["command"]
+default = []
 # A proxy, its rules, and the reports of a gate can be read from data and
 # written as data via `serde`.
 serde = ["dep:humantime-serde", "dep:serde"]
-# The `gate` command, configured via `clic` 1.1 (zero `serde` required).
+# The `gate` command, configured via `clic` 2.1 (zero `serde` required).
 command = ["dep:clic", "dep:humantime", "dep:libc", "dep:rustix"]
 
 [[bin]]

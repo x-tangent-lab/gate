@@ -3,7 +3,7 @@
 //! and upstream proxy endpoints (`http://`, `socks5h://`, `socks5://`).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use crate::{Credentials, Destination, EVERY_PORT, Rule, Target, Upstream, UpstreamScheme};
@@ -149,7 +149,7 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
 
 /// A text that is not a concrete destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotADestination(String);
+pub struct NotADestination(pub(crate) String);
 
 impl fmt::Display for NotADestination {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -186,6 +186,20 @@ impl TryFrom<String> for Destination {
     }
 }
 
+impl TryFrom<SocketAddr> for Destination {
+    type Error = NotADestination;
+
+    fn try_from(address: SocketAddr) -> Result<Destination, NotADestination> {
+        if address.port() == 0 {
+            return Err(NotADestination(address.to_string()));
+        }
+        Ok(Destination {
+            host: address.ip().to_string(),
+            port: address.port(),
+        })
+    }
+}
+
 /// A destination as text, which reads back as the same destination.
 impl From<Destination> for String {
     fn from(destination: Destination) -> String {
@@ -206,7 +220,7 @@ impl fmt::Display for Destination {
 
 /// A text that is not a valid allow/deny rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotARule(String);
+pub struct NotARule(pub(crate) String);
 
 impl fmt::Display for NotARule {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -322,9 +336,21 @@ impl fmt::Display for Rule {
     }
 }
 
+/// Credentials whose username or password violates proxy authentication rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCredentials(pub(crate) String);
+
+impl fmt::Display for InvalidCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidCredentials {}
+
 /// A text that is not a valid upstream proxy specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotAnUpstream(String);
+pub struct NotAnUpstream(pub(crate) String);
 
 impl fmt::Display for NotAnUpstream {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -363,16 +389,8 @@ impl FromStr for Upstream {
         let (credentials, host_port) = match rest.rsplit_once('@') {
             Some((userinfo, host_port)) => {
                 let (username, password) = userinfo.split_once(':').ok_or_else(bad)?;
-                if username.is_empty() {
-                    return Err(bad());
-                }
-                (
-                    Some(Credentials {
-                        username: username.to_owned(),
-                        password: password.to_owned(),
-                    }),
-                    host_port,
-                )
+                let creds = Credentials::new(username, password).map_err(|_| bad())?;
+                (Some(creds), host_port)
             }
             None => (None, rest),
         };
@@ -590,5 +608,63 @@ mod tests {
         ] {
             assert!(name(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn validated_constructors_normalize_and_reject_invalid_inputs() {
+        // Destination::new and TryFrom<SocketAddr>
+        let d = Destination::new("Example.COM.", 443).unwrap();
+        assert_eq!((d.host(), d.port()), ("example.com", 443));
+        let v6 = Destination::new("2001:DB8:0:0::7", 80).unwrap();
+        assert_eq!((v6.host(), v6.port()), ("2001:db8::7", 80));
+        assert_eq!(v6.to_string(), "[2001:db8::7]:80");
+        assert!(Destination::new("example.com", 0).is_err());
+        assert!(Destination::new("*.example.com", 443).is_err());
+        assert!(Destination::new("[::1]", 443).is_err());
+        assert!(Destination::new("127.1", 80).is_err());
+
+        let sa: SocketAddr = "[::1]:8080".parse().unwrap();
+        let from_sa = Destination::try_from(sa).unwrap();
+        assert_eq!((from_sa.host(), from_sa.port()), ("::1", 8080));
+        let zero_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert!(Destination::try_from(zero_port).is_err());
+
+        // Rule constructors
+        assert_eq!(Rule::any(EVERY_PORT).to_string(), "*:*");
+        assert_eq!(Rule::any(443).to_string(), "*:443");
+        let rn = Rule::name("Example.COM.", 443).unwrap();
+        assert_eq!(rn.target(), &Target::Name("example.com".into()));
+        assert_eq!(rn.port(), 443);
+        assert!(Rule::name("127.0.0.1", 443).is_err());
+        assert!(Rule::name("*.example.com", 443).is_err());
+        let rs = Rule::subdomain("Example.ORG.", EVERY_PORT).unwrap();
+        assert_eq!(rs.to_string(), "*.example.org:*");
+        assert!(Rule::subdomain("127.0.0.1", 80).is_err());
+        assert!(Rule::subdomain("*.example.org", 80).is_err());
+        let ri = Rule::ip("::ffff:127.0.0.1".parse().unwrap(), 80);
+        assert_eq!(ri.to_string(), "127.0.0.1:80");
+        let rc = Rule::cidr("10.1.2.3".parse().unwrap(), 8, 443).unwrap();
+        assert_eq!(rc.to_string(), "10.0.0.0/8:443");
+        assert!(Rule::cidr("10.0.0.0".parse().unwrap(), 33, 443).is_err());
+        assert!(Rule::cidr("fc00::".parse().unwrap(), 129, 443).is_err());
+
+        // Credentials::new
+        let c = Credentials::new("alice", "p@:ss").unwrap();
+        assert_eq!((c.username(), c.password()), ("alice", "p@:ss"));
+        assert!(!format!("{c:?}").contains("p@:ss"));
+        assert!(Credentials::new("", "pw").is_err());
+        assert!(Credentials::new("a:b", "pw").is_err());
+        assert!(Credentials::new("a\rb", "pw").is_err());
+        assert!(Credentials::new("a\nb", "pw").is_err());
+        assert!(Credentials::new("alice", "p\rw").is_err());
+        assert!(Credentials::new("alice", "p\nw").is_err());
+
+        // Upstream constructors
+        let dst = Destination::new("proxy.example", 1080).unwrap();
+        let u = Upstream::socks5h(dst.clone()).with_credentials(c.clone());
+        assert_eq!(u.scheme(), UpstreamScheme::Socks5h);
+        assert_eq!(u.destination(), &dst);
+        assert_eq!(u.credentials(), Some(&c));
+        assert_eq!(u.to_string(), "socks5h://alice:p@:ss@proxy.example:1080");
     }
 }

@@ -5,7 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
-use wire::Keepalive;
+use wire::{EndReason, Keepalive};
 
 /// An error, as what it says.
 pub(crate) fn error<S: Serializer>(error: &io::Error, data: S) -> Result<S::Ok, S::Error> {
@@ -33,4 +33,19 @@ pub(crate) fn keepalive<S: Serializer>(
         count: k.count,
     });
     repr.serialize(data)
+}
+
+/// Writes an [`EndReason`] in kebab-case.
+pub(crate) fn end_reason<S: Serializer>(reason: &EndReason, data: S) -> Result<S::Ok, S::Error> {
+    let text = match reason {
+        EndReason::Eof => "eof",
+        EndReason::Idle => "idle",
+        EndReason::MaxDuration => "max-duration",
+        EndReason::MaxBytes => "max-bytes",
+        EndReason::Broken => "broken",
+        EndReason::Closed => "closed",
+        EndReason::Stopped => "stopped",
+        _ => "unknown",
+    };
+    data.serialize_str(text)
 }
