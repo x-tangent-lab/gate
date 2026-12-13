@@ -1,0 +1,56 @@
+# CI description for this repository, run by a pinned cimple release.
+
+files:
+  rust-core = [./src/**, ./Cargo.toml, ./Cargo.lock]
+  rust-all = [./src/**, ./tests/**, ./README.md, ./Cargo.toml, ./Cargo.lock]
+
+groups:
+  quick = [fmt-rust, fmt-cimple, rustdoc]
+  rust = [clippy, test-rust]
+  stress = [test-stress, test-release]
+  bench = [bench-release]
+
+defaults:
+  timeout = 10m
+
+step fmt-rust [rust-all]:
+  $ cargo fmt --check
+
+step fmt-cimple [./ci.cimple]:
+  $ cimple fmt --check ci.cimple
+
+step clippy [rust-all] (fmt-rust):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        serde = "--features serde"
+        command = "--features command"
+  $ cargo clippy --locked {{features}} --all-targets -- --deny warnings
+
+step rustdoc [rust-core, ./README.md] (clippy):
+  env = { RUSTDOCFLAGS = "-D warnings" }
+  $ cargo doc --all-features --no-deps --locked
+
+step test-rust [rust-all] (clippy):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        serde = "--features serde"
+        command = "--features command"
+  $ cargo test --locked {{features}}
+
+# Heavy stress, release, and benchmark checks: run when their test files change
+# on a PR, and unconditionally on `main` (`--everything`) or `--only @stress`/`@bench`.
+
+step test-stress [./tests/stress.rs] (clippy):
+  $ cargo test --locked --all-features --test stress -- --nocapture
+
+step test-release [] (clippy):
+  $ cargo test --locked --release --all-features
+
+step bench-release [./tests/bench.rs] (clippy):
+  $ cargo test --locked --release --all-features --test bench -- --ignored --nocapture --test-threads=1
