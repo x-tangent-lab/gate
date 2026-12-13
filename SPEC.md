@@ -178,11 +178,11 @@ What it must not know:
 ### Reports
 
 - The gate tells the caller three things of a connection: it was let through, it was refused and why, it ended and how many bytes it carried each way.
-- A report holds the connection number, optional peer address, optional protocol (`HttpConnect`, `Http`, `Socks5`), optional concrete destination, and what happened (`Allowed { resolved }`, `Refused(Refusal)`, or `Ended { sent, received, duration }`).
+- A report holds the connection number, optional peer address, optional protocol (`HttpConnect`, `Http`, `Socks5`), optional concrete destination, and what happened (`Allowed { resolved }`, `Refused(Refusal)`, or `Ended { sent, received, duration, reason }` where `reason` is `wire::EndReason`).
 - The destination is as the gate read it: a name in lower case, an address in its usual form. There is none when the request could not be read, or named no destination.
 - A connection that is let through has two reports: one when the way is open, and one when it ends. A connection that is refused has one.
 - The bytes are counted from the moment the connection is let through: `sent` from the client to the destination, and `received` from the destination to the client. The request, the answer of the gate, and the head of a request for a page are not counted.
-- The function of the caller is called from the threads of the gate. Two calls may run at the same time, and the reports of two connections come in any order. A connection waits while the function runs for it.
+- The function of the caller is called from the threads of the gate. Two calls may run at the same time, and the reports of two connections come in any order. A connection waits while the function runs for it. Panics in the report callback are caught so a buggy reporter cannot abort connection handoff or terminate the `epoll` loop; panics in decision hooks are caught by `wire`'s worker pool, freeing the slot and notifying `Server::on_server_event` with `ServerEvent::DecisionPanicked`.
 - A report is written as one line, whose parts have one space between them:
 
 | What happened | The line |
@@ -220,26 +220,23 @@ What it must not know:
 
 ## The library
 
-- Serve any supported listening socket (`TcpListener`, `UnixListener`, or `vsock::VsockListener`) as a proxy, with `serve`. It takes the socket, a `Proxy` and a function of the caller. It gives a `Gate`, or the error when it cannot start to serve.
-- Describe the proxy with a `Proxy` (which implements `Default`): `allow`, `request_limit`, `connect_limit`, `max_connections`, `idle_limit`, `max_duration`, `max_bytes`, `keepalive`, `source`, and `through`.
-- Inspect live counters (`active`, `accepted`, `joined`, `sent`, `received`) with `stats` of the `Gate`.
+- Configure and serve any supported listening socket (`TcpListener`, `UnixListener`, or `vsock::VsockListener`) as a proxy via `Server::new(proxy)` (`.decide(...)`, `.on_report(...)`, `.on_server_event(...)`, `.serve(listener)`), or via the convenience functions `serve` and `serve_with`.
+- Describe the proxy with a `#[non_exhaustive]` `Proxy` (built with `Proxy::new()` / `Proxy::default()` and fluent builder methods): `allow`, `deny`, `request_limit`, `connect_limit`, `max_connections`, `idle_limit`, `max_duration`, `max_bytes`, `keepalive`, `source`, and `through`.
+- Construct validated value types through constructors (or `FromStr`), with private fields and getters:
+  - `Destination::new(host, port)` / `TryFrom<SocketAddr>` (`.host()`, `.port()`, error `NotADestination`);
+  - `Rule::any`, `Rule::name`, `Rule::subdomain`, `Rule::ip`, `Rule::cidr`, `Rule::from(Destination)` (`.target()`, `.port()`, error `NotARule`, `EVERY_PORT = 0`);
+  - `Credentials::new(username, password)` (`.username()`, `.password()`, redacted `Debug`, error `InvalidCredentials`);
+  - `Upstream::http`, `Upstream::socks5`, `Upstream::socks5h`, `.with_credentials(creds)` (`.scheme()`, `.destination()`, `.credentials()`, error `NotAnUpstream`).
+- Control a running or draining `Gate` directly or from any thread via `Gate::handle() -> Handle`: `allow`, `deny`, `rules`, `current_rules`, `stats`, `close(connection)`, and `Handle::stop()` (which stops a running gate or escalates an in-progress `Gate::drain` immediately without blocking).
 - Gracefully drain and stop a `Gate` with `drain(timeout)`, or stop immediately by dropping it.
-- Name a host and a port with a `Destination`, which has a `host` and a `port`: an entry of the list, the proxy to go out through, or what a report says was asked for.
-- Read a `Destination` from text, and write it as text. A text that is not one gives a `NotADestination`, which says what is wrong.
-- Write an entry for every port with `EVERY_PORT`.
-- Be told what happens to each connection: the function gets a `Report`, which has the `connection`, the `destination` and the `event`.
-- Tell the events apart with `Event`: `Allowed`, `Refused` with a `Refusal`, and `Ended` with `sent` and `received`.
-- Tell the refusals apart with `Refusal`: `Unreadable`, `NotATunnel`, `NotListed`, `Local`, and `Unreachable` with the error.
-- Write a `Report` or a `Refusal` as text: a report is the one line that the rules give.
-- Replace the list while the gate serves, with `allow` of the `Gate`.
-- Stop the gate by dropping the `Gate`.
+- Observe per-connection lifecycle events (`#[non_exhaustive]` `Report`, `Event`, `Refusal`, re-exported `EndReason`) and non-fatal operational events (`#[non_exhaustive]` `ServerEvent`: `AcceptError`, `WorkerSpawnFailed`, `DecisionPanicked`).
+- Apply per-connection transport overrides with `#[non_exhaustive]` `Overrides::new()` (`.idle_limit`, `.max_duration`, `.max_bytes`, `.keepalive`) returned in `Decision::AllowWith`.
 
 The features in `Cargo.toml`:
 
-- `serde`: `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report` can be read from and written to any `serde` format. Brings in `serde` and `humantime-serde`.
-- `command`: the `gate` root command (on by default). Brings in `clic` 2.1, `humantime`, `libc`, and `rustix`, with no `serde` dependency.
-- `default` is `command`.
-- With neither feature (`--no-default-features`), the crate is the library and depends on `wire` alone.
+- `default = []`: library only, depending on `wire` alone.
+- `serde`: `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report` (including `EndReason`) can be read from and written to any `serde` format. Brings in `serde` and `humantime-serde`.
+- `command`: the `gate` root command. Brings in `clic` 2.1, `humantime`, `libc`, and `rustix`, with no `serde` dependency.
 
 ## The command
 
@@ -296,10 +293,10 @@ The two worked examples (TOML files, shell commands, and folded library code) li
 
 ## Files
 
-- `Cargo.toml`: features (`command`, `serde`), version `0.2.0`, and pinned dependency versions.
+- `Cargo.toml`: features (`default = []`, `command`, `serde`), version `0.2.0`, and pinned dependency versions.
 - `README.md`: scope, command reference, and examples (also the library crate root docs).
-- `src/lib.rs`: public API (`Destination`, `Rule`, `Target`, `Upstream`, `UpstreamScheme`, `Credentials`, `Protocol`, `Request`, `Overrides`, `Decision`, `Proxy`, `Report`, `Event`, `Refusal`, `Listener`, `Gate`, `serve`, `serve_with`, and re-exports `Stats`, `Keepalive`, `vsock`).
-- `src/text.rs`: parsing and formatting for `Destination`, `Rule`, `Upstream`, host names, CIDR masking, and RFC 4648 Base64 encoding.
+- `src/lib.rs`: public SemVer API (`Destination`, `Rule`, `Target`, `Upstream`, `UpstreamScheme`, `Credentials`, `Protocol`, `Request`, `Overrides`, `Decision`, `Proxy`, `Report`, `Event`, `Refusal`, `ServerEvent`, `Server`, `Listener`, `Handle`, `Gate`, `serve`, `serve_with`, and re-exports `EndReason`, `Stats`, `Keepalive`, `vsock`).
+- `src/text.rs`: parsing, formatting, and error types (`NotADestination`, `NotARule`, `NotAnUpstream`, `InvalidCredentials`) for `Destination`, `Rule`, `Upstream`, host names, CIDR masking, and RFC 4648 Base64 encoding.
 - `src/allow.rs`: compiled `RuleSet` (`allow`/`deny` with deny precedence), IPv4/IPv6 CIDR matching, and local/private address detection.
 - `src/http.rs`: HTTP proxy protocol (`CONNECT`, plain-HTTP page forwarding with strict header/path validation, hop-by-hop header stripping, refusals, Basic `Proxy-Authorization`, and upstream `CONNECT` response reading).
 - `src/socks.rs`: SOCKS 5 server (RFC 1928) and upstream client (`socks5h://`/`socks5://` with optional RFC 1929 auth).
@@ -322,6 +319,7 @@ The tests need no internet: proxies, destinations, and mock upstreams run on loo
 
 ## Decisions
 
+- **SemVer-stable `v1.0.0` API surface, `Server`, `Handle`, `EndReason`, panic isolation, and `default = []`.** On 13 December 2026 the owner approved preparing `gate` for `v1.0.0`: making `default = []` (library-only by default, matching `wire`), sealing `Destination`/`Rule`/`Credentials`/`Upstream` fields behind validated constructors and getters, marking extensible structs/enums/struct-variants `#[non_exhaustive]` with fluent builders on `Proxy` and `Overrides`, adding `Server` builder with `ServerEvent` forwarding and panic isolation on `decide` and `report` callbacks, exposing `Gate::handle() -> Handle` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`) and `Gate::close`, and surfacing `wire::EndReason` on `Event::Ended`.
 - **Update dependencies to `wire` `v1.1.1`, `clic` `v2.1.0`, and latest crates.io patches.** On 13 December 2026 the owner requested updating dependencies: `wire` moved from `v0.2.0` to `v1.1.1` (adopting `wire::Config`, root `wire::Keepalive`, and `wire::Ended` in `on_end`), `clic` moved from `v1.1.0` to `v2.1.0` (dropping redundant `#[clic(default)]` on the nested `proxy` struct), and `serde`/`serde_json`/transitive lockfile entries moved to their latest compatible versions.
 - **Upgrade CLI to `clic` `v1.1.0` root command, `SIGHUP` reload, `--control`, and `v0.2.0`.** On 7 December 2026 the owner approved upgrading the `gate` binary to a `clic` 1.1 root command (removing `serde` from `command`), replacing 1s file polling with `SIGHUP` config-file reload, adding `signalfd` + `--drain`, `-q`/`--format json`, `--control <path>`, TCP `workers`, Unix `mode`, `vsock://`, `through_username`/`through_password` (`clic::Secret`), expanding CI to test feature combinations, and releasing `v0.2.0`.
 - **Generic policy, validated rules, enriched reports, and upstream auth/SOCKS 5.** On 7 December 2026 the owner approved separating concrete `Destination` from validated `Rule` (adding IPv4/IPv6 CIDR ranges and `deny`-overrides-`allow`), adding `serve_with` custom policy hooks with per-connection `Overrides`, enriching `Report` with `peer`, `protocol`, `resolved`, `duration`, and `Refusal::Denied`, and adding `Upstream` with HTTP Basic `Proxy-Authorization` and SOCKS 5 (`socks5h://`, `socks5://`) support.

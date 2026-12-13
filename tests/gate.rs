@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gate::{
-    Credentials, Decision, Destination, Event, Gate, Overrides, Protocol, Proxy, Refusal, Report,
-    Rule, Upstream, UpstreamScheme,
+    Credentials, Decision, Destination, EndReason, Event, Gate, Overrides, Protocol, Proxy,
+    Refusal, Report, Rule, Server, ServerEvent, Upstream,
 };
 
 /// Longer than anything here takes, so that a failure is not a hang.
@@ -103,12 +103,10 @@ fn rule(host: &str, port: u16) -> Rule {
 
 /// A proxy with this list, and limits that no test reaches by accident.
 fn proxy(allow: &[(&str, u16)]) -> Proxy {
-    Proxy {
-        allow: allow.iter().map(|(h, p)| rule(h, *p)).collect(),
-        request_limit: PATIENCE,
-        connect_limit: PATIENCE,
-        ..Proxy::default()
-    }
+    Proxy::new()
+        .allow(allow.iter().map(|(h, p)| rule(h, *p)))
+        .request_limit(PATIENCE)
+        .connect_limit(PATIENCE)
 }
 
 /// Reads an answer up to its empty line, and no further. Returns its status.
@@ -196,10 +194,7 @@ fn refuses_a_destination_that_is_not_listed() {
     assert!(!was_reached(&other));
     assert!(!was_reached(&listed));
     let report = case.report();
-    let asked = Destination {
-        host: "127.0.0.1".into(),
-        port: other_port,
-    };
+    let asked = Destination::new("127.0.0.1", other_port).unwrap();
     assert_eq!(report.destination, Some(asked));
     assert!(matches!(report.event, Event::Refused(Refusal::NotListed)));
 }
@@ -272,10 +267,7 @@ fn a_new_list_judges_what_is_asked_after_it_and_ends_nothing() {
 fn a_connection_that_is_quiet_for_too_long_ends() {
     // A destination that keeps its connection open, and says nothing.
     let (port, _held) = destination(|connection| connection);
-    let quiet = Proxy {
-        idle_limit: Some(Duration::from_millis(300)),
-        ..proxy(&[("127.0.0.1", port)])
-    };
+    let quiet = proxy(&[("127.0.0.1", port)]).idle_limit(Duration::from_millis(300));
     let case = Case::start(LOOPBACK, quiet);
     let client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed { .. }));
@@ -287,6 +279,7 @@ fn a_connection_that_is_quiet_for_too_long_ends() {
             Event::Ended {
                 sent: 0,
                 received: 0,
+                reason: EndReason::Idle,
                 ..
             }
         ),
@@ -479,21 +472,14 @@ fn a_gate_goes_out_through_another_proxy() {
     });
     // The other proxy is a gate too, with a list of its own.
     let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
-    let inner = Proxy {
-        through: Some(Upstream {
-            scheme: UpstreamScheme::Http,
-            destination: Destination {
-                host: "127.0.0.1".into(),
-                port: outer.address.port(),
-            },
-            credentials: None,
-        }),
-        ..proxy(&[
-            ("127.0.0.1", port),
-            ("127.0.0.1", page_port),
-            ("127.0.0.1", 9),
-        ])
-    };
+    let inner = proxy(&[
+        ("127.0.0.1", port),
+        ("127.0.0.1", page_port),
+        ("127.0.0.1", 9),
+    ])
+    .through(Upstream::http(
+        Destination::try_from(outer.address).unwrap(),
+    ));
     let inner = Case::start(LOOPBACK, inner);
     let asked_of_outer = |outer: &Case| {
         let report = outer.report();
@@ -508,7 +494,7 @@ fn a_gate_goes_out_through_another_proxy() {
     let mut client = inner.open(port);
     assert!(matches!(
         inner.report().event,
-        Event::Allowed { resolved: None }
+        Event::Allowed { resolved: None, .. }
     ));
     assert_eq!(asked_of_outer(&outer), format!("127.0.0.1:{port}"));
     client.write_all(b"ping").unwrap();
@@ -592,10 +578,7 @@ fn rejects_legacy_ipv4_notations_even_with_wildcard_list() {
 
 #[test]
 fn the_time_limit_is_for_the_whole_request() {
-    let slow = Proxy {
-        request_limit: Duration::from_millis(200),
-        ..proxy(&[])
-    };
+    let slow = proxy(&[]).request_limit(Duration::from_millis(200));
     let case = Case::start(LOOPBACK, slow);
     let mut client = case.connect();
     let mut slow = client.try_clone().unwrap();
@@ -626,10 +609,7 @@ fn what_the_client_sends_right_after_its_request_reaches_the_destination() {
 fn reports_what_each_connection_asked_for_and_carried() {
     let (port, _) = destination(shout);
     let case = Case::new(&[("127.0.0.1", port)]);
-    let asked = Some(Destination {
-        host: "127.0.0.1".into(),
-        port,
-    });
+    let asked = Some(Destination::new("127.0.0.1", port).unwrap());
 
     let (_refused, _) = case.ask("127.0.0.1", 1);
     let report = case.report();
@@ -644,7 +624,8 @@ fn reports_what_each_connection_asked_for_and_carried() {
     assert!(matches!(
         report.event,
         Event::Allowed {
-            resolved: Some(ip)
+            resolved: Some(ip),
+            ..
         } if ip == "127.0.0.1".parse::<IpAddr>().unwrap()
     ));
 
@@ -659,11 +640,13 @@ fn reports_what_each_connection_asked_for_and_carried() {
         sent,
         received,
         duration,
+        reason,
+        ..
     } = report.event
     else {
         panic!("the connection has not ended");
     };
-    assert_eq!((sent, received), (9, 9));
+    assert_eq!((sent, received, reason), (9, 9, EndReason::Eof));
     assert!(duration < PATIENCE);
 }
 
@@ -681,16 +664,22 @@ fn dropping_it_makes_the_last_reports_before_it_returns() {
 
     let last = reports.into_inner().unwrap().try_recv();
     let last = last.map(|report| report.event);
-    assert!(matches!(last, Ok(Event::Ended { .. })), "{last:?}");
+    assert!(
+        matches!(
+            last,
+            Ok(Event::Ended {
+                reason: EndReason::Stopped,
+                ..
+            })
+        ),
+        "{last:?}"
+    );
     release.send(()).unwrap();
 }
 
 #[test]
 fn dropping_it_does_not_wait_for_a_client_that_has_not_asked_yet() {
-    let patient = Proxy {
-        request_limit: Duration::from_secs(60),
-        ..proxy(&[])
-    };
+    let patient = proxy(&[]).request_limit(Duration::from_secs(60));
     let case = Case::start(LOOPBACK, patient);
     let mut client = case.connect();
     // The proxy has the connection once it has taken these bytes.
@@ -773,28 +762,30 @@ fn serves_http_and_socks_over_a_unix_socket_listener() {
 fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     // 1. max_bytes caps total cumulative bytes across both directions.
     let (port, _) = destination(shout);
-    let capped = Proxy {
-        max_bytes: Some(8),
-        source: Some("127.0.0.1".parse::<IpAddr>().unwrap()),
-        ..proxy(&[("127.0.0.1", port)])
-    };
+    let capped = proxy(&[("127.0.0.1", port)])
+        .max_bytes(8)
+        .source("127.0.0.1".parse::<IpAddr>().unwrap());
     let case = Case::start(LOOPBACK, capped);
     let mut client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed { .. }));
     client.write_all(b"abcdefghij").unwrap();
     let got = read_all(&client);
     assert!(got.len() <= 8, "{got:?}");
-    let Event::Ended { sent, received, .. } = case.report().event else {
+    let Event::Ended {
+        sent,
+        received,
+        reason,
+        ..
+    } = case.report().event
+    else {
         panic!("expected Ended");
     };
     assert!(sent + received <= 8, "sent={sent} received={received}");
+    assert_eq!(reason, EndReason::MaxBytes);
 
     // 2. max_duration ends an active connection even while traffic flows.
     let (port, _) = destination(shout);
-    let timed = Proxy {
-        max_duration: Some(Duration::from_millis(200)),
-        ..proxy(&[("127.0.0.1", port)])
-    };
+    let timed = proxy(&[("127.0.0.1", port)]).max_duration(Duration::from_millis(200));
     let case = Case::start(LOOPBACK, timed);
     let client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed { .. }));
@@ -810,7 +801,13 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     });
     let _ = read_all(&client);
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(matches!(case.report().event, Event::Ended { .. }));
+    assert!(matches!(
+        case.report().event,
+        Event::Ended {
+            reason: EndReason::MaxDuration,
+            ..
+        }
+    ));
     let _ = ticker.join();
 
     // 3. drain waits for an open connection to finish and returns final stats.
@@ -854,16 +851,14 @@ fn enforces_cidr_allow_and_deny_override_including_post_dns() {
     let (denied_port, _) = destination(shout);
     let case = Case::start(
         LOOPBACK,
-        Proxy {
-            allow: vec![
+        Proxy::new()
+            .allow([
                 "127.0.0.0/8:*".parse().unwrap(),
                 format!("localhost:{denied_port}").parse().unwrap(),
-            ],
-            deny: vec![format!("127.0.0.1:{denied_port}").parse().unwrap()],
-            request_limit: PATIENCE,
-            connect_limit: PATIENCE,
-            ..Proxy::default()
-        },
+            ])
+            .deny([format!("127.0.0.1:{denied_port}").parse().unwrap()])
+            .request_limit(PATIENCE)
+            .connect_limit(PATIENCE),
     );
 
     // Allowed by 127.0.0.0/8:* CIDR.
@@ -906,20 +901,12 @@ fn serve_with_custom_policy_hook_overrides_and_defers() {
     let (sender, reports) = mpsc::channel();
     let gate = gate::serve_with(
         listener,
-        Proxy {
-            allow: vec![rule("127.0.0.1", defer_port)],
-            request_limit: PATIENCE,
-            connect_limit: PATIENCE,
-            ..Proxy::default()
-        },
+        proxy(&[("127.0.0.1", defer_port)]),
         move |req| {
             assert!(req.peer.is_some());
-            if req.destination.port == policy_port {
-                Decision::AllowWith(Overrides {
-                    max_bytes: Some(4),
-                    ..Overrides::default()
-                })
-            } else if req.destination.port == 9999 {
+            if req.destination.port() == policy_port {
+                Decision::AllowWith(Overrides::new().max_bytes(4))
+            } else if req.destination.port() == 9999 {
                 Decision::Refuse(Refusal::Denied)
             } else {
                 Decision::Defer
@@ -992,23 +979,14 @@ fn sends_basic_auth_to_upstream_http_proxy() {
 
     let case = Case::start(
         LOOPBACK,
-        Proxy {
-            allow: vec!["example.com:*".parse().unwrap()],
-            through: Some(Upstream {
-                scheme: UpstreamScheme::Http,
-                destination: Destination {
-                    host: "127.0.0.1".into(),
-                    port: upstream_port,
-                },
-                credentials: Some(Credentials {
-                    username: "alice".into(),
-                    password: "secret".into(),
-                }),
-            }),
-            request_limit: PATIENCE,
-            connect_limit: PATIENCE,
-            ..Proxy::default()
-        },
+        Proxy::new()
+            .allow(["example.com:*".parse().unwrap()])
+            .through(
+                Upstream::http(Destination::new("127.0.0.1", upstream_port).unwrap())
+                    .with_credentials(Credentials::new("alice", "secret").unwrap()),
+            )
+            .request_limit(PATIENCE)
+            .connect_limit(PATIENCE),
     );
 
     // 1. CONNECT request
@@ -1040,17 +1018,11 @@ fn connects_through_upstream_socks5_and_socks5h_proxies() {
     let outer = Case::new(&[("127.0.0.1", port), ("127.0.0.1", page_port)]);
     let inner = Case::start(
         LOOPBACK,
-        Proxy {
-            allow: vec![rule("127.0.0.1", port), rule("127.0.0.1", page_port)],
-            through: Some(
-                format!("socks5h://127.0.0.1:{}", outer.address.port())
-                    .parse()
-                    .unwrap(),
-            ),
-            request_limit: PATIENCE,
-            connect_limit: PATIENCE,
-            ..Proxy::default()
-        },
+        proxy(&[("127.0.0.1", port), ("127.0.0.1", page_port)]).through(
+            format!("socks5h://127.0.0.1:{}", outer.address.port())
+                .parse()
+                .unwrap(),
+        ),
     );
 
     let mut client = inner.open(port);
@@ -1113,27 +1085,159 @@ fn connects_through_upstream_socks5_and_socks5h_proxies() {
 
     let authed = Case::start(
         LOOPBACK,
-        Proxy {
-            allow: vec![
-                rule("localhost", target_port),
-                rule("127.0.0.1", target_port),
-            ],
-            through: Some(
-                format!("socks5://bob:pw@127.0.0.1:{mock_port}")
-                    .parse()
-                    .unwrap(),
-            ),
-            request_limit: PATIENCE,
-            connect_limit: PATIENCE,
-            ..Proxy::default()
-        },
+        proxy(&[("localhost", target_port), ("127.0.0.1", target_port)]).through(
+            format!("socks5://bob:pw@127.0.0.1:{mock_port}")
+                .parse()
+                .unwrap(),
+        ),
     );
     let (mut client, status) = authed.ask("localhost", target_port);
     assert_eq!(status, 200);
     assert!(matches!(
         authed.report().event,
-        Event::Allowed { resolved: Some(ip) } if ip == "127.0.0.1".parse::<IpAddr>().unwrap()
+        Event::Allowed { resolved: Some(ip), .. } if ip == "127.0.0.1".parse::<IpAddr>().unwrap()
     ));
     client.write_all(b"auth").unwrap();
     assert_eq!(read_as_many(&client, "AUTH"), "AUTH");
+}
+
+#[test]
+fn handle_closes_individual_connection_updates_rules_and_escalates_drain() {
+    let (first_port, _hold_first) = destination(|conn| conn);
+    let (second_port, _hold_second) = destination(|conn| conn);
+    let case = Case::new(&[("127.0.0.1", first_port), ("127.0.0.1", second_port)]);
+    let handle = case.gate.handle();
+
+    let first_client = case.open(first_port);
+    let first_allowed = case.report();
+    assert_eq!(first_allowed.connection, 1);
+    assert!(matches!(first_allowed.event, Event::Allowed { .. }));
+
+    let second_client = case.open(second_port);
+    let second_allowed = case.report();
+    assert_eq!(second_allowed.connection, 2);
+    assert!(matches!(second_allowed.event, Event::Allowed { .. }));
+    assert_eq!(handle.stats().active, 2);
+
+    // Close only connection 1 via Handle; connection 2 remains open.
+    handle.close(1);
+    assert_eq!(read_all(&first_client), "");
+    let ended1 = case.report();
+    assert_eq!(ended1.connection, 1);
+    assert!(
+        matches!(
+            ended1.event,
+            Event::Ended {
+                reason: EndReason::Closed,
+                ..
+            }
+        ),
+        "{ended1:?}"
+    );
+    assert_eq!(handle.stats().active, 1);
+
+    // Replace rules via Handle and inspect snapshot.
+    handle.rules(vec![rule("example.com", 443)], vec![rule("*", 22)]);
+    let (allow, deny) = handle.current_rules();
+    assert_eq!(allow, vec![rule("example.com", 443)]);
+    assert_eq!(deny, vec![rule("*", 22)]);
+
+    // Start an unbounded drain on a background thread, then escalate via Handle::stop.
+    let Case { reports, gate, .. } = case;
+    let drainer = thread::spawn(move || gate.drain(None));
+    thread::sleep(Duration::from_millis(50));
+    handle.stop();
+
+    let final_stats = drainer.join().unwrap();
+    assert_eq!(final_stats.active, 0);
+    assert_eq!(final_stats.joined, 2);
+    assert_eq!(read_all(&second_client), "");
+    let ended2 = reports.into_inner().unwrap().try_recv().unwrap();
+    assert_eq!(ended2.connection, 2);
+    assert!(
+        matches!(
+            ended2.event,
+            Event::Ended {
+                reason: EndReason::Stopped,
+                ..
+            }
+        ),
+        "{ended2:?}"
+    );
+}
+
+#[test]
+fn server_builder_isolates_panics_in_decide_and_report_callbacks() {
+    let (ok_port, _) = destination(shout);
+    let (report_panic_port, _) = destination(shout);
+    let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    let gate = Server::new(proxy(&[
+        ("127.0.0.1", ok_port),
+        ("127.0.0.1", report_panic_port),
+    ]))
+    .decide(move |req| {
+        if req.destination.port() == 6666 {
+            panic!("boom in policy");
+        }
+        Decision::Defer
+    })
+    .on_report(move |report| {
+        let should_panic = report
+            .destination
+            .as_ref()
+            .is_some_and(|d| d.port() == report_panic_port);
+        let _ = rep_tx.send(report);
+        if should_panic {
+            panic!("boom in report");
+        }
+    })
+    .on_server_event(move |event| {
+        let _ = ev_tx.send(event);
+    })
+    .serve(listener)
+    .unwrap();
+
+    let case = Case {
+        address,
+        reports: Mutex::new(rep_rx),
+        gate,
+    };
+
+    // 1. A panic inside `decide` closes the client, frees the slot, and emits
+    //    `ServerEvent::DecisionPanicked` without taking down the gate.
+    let mut bad = case.connect();
+    bad.write_all(b"CONNECT 127.0.0.1:6666 HTTP/1.1\r\n\r\n")
+        .unwrap();
+    assert!(matches!(bad.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+    let ev = ev_rx.recv_timeout(PATIENCE).unwrap();
+    assert!(
+        matches!(ev, ServerEvent::DecisionPanicked { connection: 1, .. }),
+        "{ev:?}"
+    );
+
+    // 2. A panic inside `on_report` (for both Allowed and Ended) does not
+    //    abort joining the connection or crash the epoll loop.
+    let mut client = case.open(report_panic_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    client.write_all(b"live").unwrap();
+    assert_eq!(read_as_many(&client, "LIVE"), "LIVE");
+    drop(client);
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+
+    // 3. Subsequent normal connections still work cleanly and counters reconcile.
+    let mut ok = case.open(ok_port);
+    assert!(matches!(case.report().event, Event::Allowed { .. }));
+    ok.write_all(b"ok").unwrap();
+    assert_eq!(read_as_many(&ok, "OK"), "OK");
+    drop(ok);
+    assert!(matches!(case.report().event, Event::Ended { .. }));
+
+    let stats = case.gate.drain(Some(PATIENCE));
+    assert_eq!(stats.active, 0);
+    assert_eq!(stats.accepted, 3);
+    assert_eq!(stats.joined, 2);
 }

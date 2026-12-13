@@ -127,6 +127,7 @@ fn it_serves_from_config_overrides_and_reports_text_and_json() {
     let ended: serde_json::Value = serde_json::from_str(&json_gate.line().unwrap()).unwrap();
     assert_eq!(ended["event"], "ended");
     assert_eq!(ended["received"], 5);
+    assert_eq!(ended["reason"], "eof");
     assert!(ended["duration_ms"].is_u64());
 
     json_gate.signal(libc::SIGTERM);

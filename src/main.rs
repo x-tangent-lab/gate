@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Secret, Verbosity, Written};
 use gate::vsock::{self, VsockListener};
-use gate::{Credentials, Event, Gate, Keepalive, Proxy, Refusal, Report, Rule, Stats, Upstream};
+use gate::{
+    Credentials, EndReason, Event, Gate, Keepalive, Proxy, Refusal, Report, Rule, Stats, Upstream,
+};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
@@ -240,6 +242,7 @@ impl Output {
             Event::Allowed { .. } => "allowed",
             Event::Refused(_) => "refused",
             Event::Ended { .. } => "ended",
+            _ => "unknown",
         };
         fields.push_str(&format!(
             r#"{{"event":"{event_name}","connection":{}"#,
@@ -258,11 +261,12 @@ impl Output {
             ));
         }
         match &report.event {
-            Event::Allowed { resolved } => {
-                if let Some(ip) = resolved {
-                    fields.push_str(&format!(r#","resolved":"{ip}""#));
-                }
+            Event::Allowed {
+                resolved: Some(ip), ..
+            } => {
+                fields.push_str(&format!(r#","resolved":"{ip}""#));
             }
+            Event::Allowed { .. } => {}
             Event::Refused(why) => {
                 let kind = match why {
                     Refusal::Unreadable => "unreadable",
@@ -271,6 +275,7 @@ impl Output {
                     Refusal::Denied => "denied",
                     Refusal::Local => "local",
                     Refusal::Unreachable(_) => "unreachable",
+                    _ => "unknown",
                 };
                 fields.push_str(&format!(r#","reason":"{kind}""#));
                 if let Refusal::Unreachable(error) = why {
@@ -284,12 +289,25 @@ impl Output {
                 sent,
                 received,
                 duration,
+                reason,
+                ..
             } => {
+                let reason = match reason {
+                    EndReason::Eof => "eof",
+                    EndReason::Idle => "idle",
+                    EndReason::MaxDuration => "max-duration",
+                    EndReason::MaxBytes => "max-bytes",
+                    EndReason::Broken => "broken",
+                    EndReason::Closed => "closed",
+                    EndReason::Stopped => "stopped",
+                    _ => "unknown",
+                };
                 fields.push_str(&format!(
-                    r#","sent":{sent},"received":{received},"duration_ms":{}"#,
+                    r#","sent":{sent},"received":{received},"duration_ms":{},"reason":"{reason}""#,
                     duration.as_millis()
                 ));
             }
+            _ => {}
         }
         fields.push('}');
         say(&fields);
@@ -489,16 +507,15 @@ fn parse_listen(written: &Written) -> Result<Listen, String> {
 }
 
 fn build_proxy(args: ProxyArgs) -> Result<Proxy, String> {
-    let defaults = Proxy::default();
     let mut through = args.through.map(|u| u.0);
     if args.through_username.is_some() || args.through_password.is_some() {
-        let Some(ref mut upstream) = through else {
+        let Some(upstream) = through else {
             return Err(
                 "`proxy.through_username` / `proxy.through_password` require `proxy.through`"
                     .into(),
             );
         };
-        if upstream.credentials.is_some() {
+        if upstream.credentials().is_some() {
             return Err(
                 "specify upstream credentials either in `proxy.through` or via `proxy.through_username`/`proxy.through_password`, not both".into(),
             );
@@ -506,33 +523,44 @@ fn build_proxy(args: ProxyArgs) -> Result<Proxy, String> {
         let Some(username) = args.through_username else {
             return Err("`proxy.through_password` requires `proxy.through_username`".into());
         };
-        if username.is_empty() || username.contains(['\r', '\n']) {
-            return Err(
-                "`proxy.through_username` must be non-empty and contain no newlines".into(),
-            );
-        }
         let password = args
             .through_password
             .map(|secret| secret.expose().to_owned())
             .unwrap_or_default();
-        if password.contains(['\r', '\n']) {
-            return Err("`proxy.through_password` must contain no newlines".into());
-        }
-        upstream.credentials = Some(Credentials { username, password });
+        let credentials = Credentials::new(username, password).map_err(|err| {
+            format!("invalid `proxy.through_username`/`proxy.through_password`: {err}")
+        })?;
+        through = Some(upstream.with_credentials(credentials));
     }
-    Ok(Proxy {
-        allow: args.allow.into_iter().map(|r| r.0).collect(),
-        deny: args.deny.into_iter().map(|r| r.0).collect(),
-        request_limit: args.request_limit.map_or(defaults.request_limit, |s| s.0),
-        connect_limit: args.connect_limit.map_or(defaults.connect_limit, |s| s.0),
-        max_connections: args.max_connections,
-        idle_limit: args.idle_limit.map(|s| s.0),
-        max_duration: args.max_duration.map(|s| s.0),
-        max_bytes: args.max_bytes,
-        keepalive: args.keepalive.map(|s| Keepalive::from_idle(s.0)),
-        source: args.source,
-        through,
-    })
+    let mut proxy = Proxy::new()
+        .allow(args.allow.into_iter().map(|r| r.0))
+        .deny(args.deny.into_iter().map(|r| r.0))
+        .max_connections(args.max_connections);
+    if let Some(limit) = args.request_limit {
+        proxy = proxy.request_limit(limit.0);
+    }
+    if let Some(limit) = args.connect_limit {
+        proxy = proxy.connect_limit(limit.0);
+    }
+    if let Some(limit) = args.idle_limit {
+        proxy = proxy.idle_limit(limit.0);
+    }
+    if let Some(limit) = args.max_duration {
+        proxy = proxy.max_duration(limit.0);
+    }
+    if let Some(limit) = args.max_bytes {
+        proxy = proxy.max_bytes(limit);
+    }
+    if let Some(idle) = args.keepalive {
+        proxy = proxy.keepalive(Keepalive::from_idle(idle.0));
+    }
+    if let Some(source) = args.source {
+        proxy = proxy.source(source);
+    }
+    if let Some(upstream) = through {
+        proxy = proxy.through(upstream);
+    }
+    Ok(proxy)
 }
 
 fn startup(

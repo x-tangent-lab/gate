@@ -7,13 +7,13 @@ Connect each connection accepted on a socket to its destination, or refuse it, a
 - Serve any listening stream socket it is given — **TCP**, **Unix domain socket**, or **Linux `AF_VSOCK`** — in whatever network that socket lives, on `wire`'s `epoll` + `splice(2)` loop.
 - Serve three kinds of client on that same socket: HTTP `CONNECT host:port` (`HTTPS_PROXY`), plain HTTP forward-proxy requests (`GET http://example.com/`, `HTTP_PROXY`), and SOCKS 5 (`ALL_PROXY=socks5h://...`, auto-detected from the first byte).
 - Pass a plain-HTTP page request on to its server in origin form (with the path from the URL, `Host:` set strictly from the URL, proxy and `Connection`-nominated hop-by-hop headers stripped, and `Connection: close`), carrying one request per connection.
-- Decide each connection by validated **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and specific ports or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`serve_with` custom policy hook** in the library with optional per-connection transport overrides.
+- Decide each connection by validated **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and specific ports or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`Server::decide` / `serve_with` custom policy hook** in the library with optional per-connection transport overrides.
 - Look names up on its own side so clients need no name service.
 - Reach local or private addresses (`127.0.0.0/8`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/broadcast, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped forms) only when explicitly permitted by an IP or CIDR `allow` rule — never via `*` — and connect directly to the checked address.
 - Forward allowed connections through an upstream **HTTP** (`http://`, with optional Basic `Proxy-Authorization`) or **SOCKS 5** (`socks5h://` remote DNS or `socks5://` local DNS, with optional RFC 1929 auth) proxy when configured.
 - Enforce concurrency (`max_connections`) and per-connection transport controls (`idle_limit`, `max_duration`, `max_bytes`, TCP `keepalive`, and outbound `source` IP).
-- Report rich connection lifecycle events (`connection`, `peer`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration }`) and expose live atomic `Stats`.
-- Replace `allow` / `deny` rules live without dropping open connections, gracefully `drain(timeout)` active connections, or stop immediately on `Drop`.
+- Report rich connection lifecycle events (`connection`, `peer`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration, reason }`), isolate callback panics with `Server::on_server_event`, and expose live atomic `Stats`.
+- Control a running or draining gate from any thread via `Gate::handle()` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`), gracefully `drain(timeout)` active connections, or stop immediately on `Drop`.
 
 It is built on the `wire` crate, which serves sockets on `epoll` + `splice(2)`. `gate` adds what a proxy is: request parsing, policy/rule evaluation, dialing, protocol answers, and structured reporting.
 
@@ -77,7 +77,7 @@ gate --control /run/gate.ctl listen=./proxy.sock mode=0660
   - `stats` → `ok active=<n> accepted=<n> joined=<n> sent=<n> received=<n>`
   - `drain [<duration>]` → `ok draining` and graceful shutdown
 
-**In a build**, the `command` feature is on by default (`clic`, `humantime`, `libc`, `rustix`, no `serde`). The optional `serde` feature enables serialization/deserialization of `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report`. With `--no-default-features`, the crate is the library and depends on `wire` alone.
+**In a build**, no optional features are enabled by default (`default = []`), so library consumers depend on `wire` alone. Build the `gate` binary with `--features command` (`clic`, `humantime`, `libc`, `rustix`, no `serde`). The optional `serde` feature enables serialization/deserialization of `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report`.
 
 ## Requirements
 
@@ -130,7 +130,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 
-use gate::{Destination, Event, Gate, Proxy, Refusal, Report, Rule, Upstream, UpstreamScheme};
+use gate::{Destination, Event, Gate, Proxy, Refusal, Report, Rule, Upstream};
 
 /// Serves a proxy with these rules on a free loopback port, optionally
 /// forwarding through another proxy.
@@ -140,19 +140,10 @@ fn serve(
     through: Option<SocketAddr>,
     reports: mpsc::Sender<Report>,
 ) -> Result<(SocketAddr, Gate), Box<dyn Error>> {
-    let proxy = Proxy {
-        allow,
-        deny,
-        through: through.map(|other| Upstream {
-            scheme: UpstreamScheme::Http,
-            destination: Destination {
-                host: other.ip().to_string(),
-                port: other.port(),
-            },
-            credentials: None,
-        }),
-        ..Proxy::default()
-    };
+    let mut proxy = Proxy::new().allow(allow).deny(deny);
+    if let Some(other) = through {
+        proxy = proxy.through(Upstream::http(Destination::try_from(other)?));
+    }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let gate = gate::serve(listener, proxy, move |report| {
@@ -311,10 +302,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let server = TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
 
-    let proxy = Proxy {
-        allow: vec!["*:*".parse()?, "127.0.0.0/8:*".parse()?],
-        ..Proxy::default()
-    };
+    let proxy = Proxy::new().allow(["*:*".parse()?, "127.0.0.0/8:*".parse()?]);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let (reports, asked) = mpsc::channel();
