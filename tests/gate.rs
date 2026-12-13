@@ -1135,6 +1135,10 @@ fn handle_closes_individual_connection_updates_rules_and_escalates_drain() {
         ),
         "{ended1:?}"
     );
+    let deadline = Instant::now() + PATIENCE;
+    while handle.stats().active != 1 && Instant::now() < deadline {
+        thread::yield_now();
+    }
     assert_eq!(handle.stats().active, 1);
 
     // Replace rules via Handle and inspect snapshot.

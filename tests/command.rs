@@ -462,3 +462,215 @@ fn unix_listener_applies_mode_reloads_mode_and_cleans_up_socket() {
     assert_eq!(gate.ended().unwrap().0, Some(0));
     assert!(!sock.exists(), "Unix socket removed on clean exit");
 }
+
+#[test]
+fn short_flags_client_auth_and_secret_redaction_work() {
+    let destination = hello_server();
+
+    // `--print-config` redacts `client_password`.
+    let out = gate_cmd()
+        .args([
+            "-l",
+            "127.0.0.1:0",
+            "-w",
+            "2",
+            "-d",
+            "2s",
+            "-a",
+            &format!(r#"["{destination}"]"#),
+            "proxy.client_username=alice",
+            "--print-config",
+        ])
+        .env("GATE_PROXY__CLIENT_PASSWORD", "top-secret-client")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.contains("<redacted>"), "{printed}");
+    assert!(!printed.contains("top-secret-client"), "{printed}");
+
+    // Start with short flags `-l`, `-d`, `-a`, JSON output, and client auth.
+    let mut cmd = gate_cmd();
+    cmd.args([
+        "--format",
+        "json",
+        "-l",
+        "127.0.0.1:0",
+        "-d",
+        "2s",
+        "-a",
+        &format!(r#"["{destination}"]"#),
+        "proxy.client_username=alice",
+    ])
+    .env("GATE_PROXY__CLIENT_PASSWORD", "secret");
+    let gate = trial::start(&mut cmd).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    let proxy: SocketAddr = first["place"].as_str().unwrap().parse().unwrap();
+
+    // Without auth -> 407 and `"reason": "auth-required"`.
+    let unauth = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
+    assert!(unauth.starts_with("HTTP/1.1 407 "), "{unauth}");
+    let refused: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(refused["event"], "refused");
+    assert_eq!(refused["reason"], "auth-required");
+
+    // With Basic auth (`alice:secret` -> `YWxpY2U6c2VjcmV0`) -> 200 and `"identity": "alice"`.
+    let authed = ask(
+        proxy,
+        &format!(
+            "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n"
+        ),
+    );
+    assert!(authed.ends_with("hello"), "{authed}");
+    let allowed: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(allowed["event"], "allowed");
+    assert_eq!(allowed["identity"], "alice");
+    let ended: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(ended["event"], "ended");
+    assert_eq!(ended["identity"], "alice");
+    assert_eq!(ended["reason"], "eof");
+
+    gate.signal(libc::SIGTERM);
+    assert_eq!(gate.ended().unwrap().0, Some(0));
+}
+
+#[test]
+fn control_close_multiplexes_around_stalled_client_and_double_sigterm_escalates_drain() {
+    // Silent server holding connections open until closed.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dst = server.local_addr().unwrap();
+    let (hold_tx, _hold_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for conn in server.incoming().flatten() {
+            let _ = hold_tx.send(conn);
+        }
+    });
+
+    let ctl = tmp_path("ctl-multi.sock");
+    let _ = fs::remove_file(&ctl);
+    let mut cmd = gate_cmd();
+    cmd.args([
+        "--format",
+        "json",
+        "--control",
+        ctl.to_str().unwrap(),
+        "-d",
+        "30s",
+        "-l",
+        "127.0.0.1:0",
+        "-a",
+        &format!(r#"["{dst}"]"#),
+    ]);
+    let gate = trial::start(&mut cmd).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    let proxy: SocketAddr = first["place"].as_str().unwrap().parse().unwrap();
+
+    let open_tunnel = || {
+        let mut c = TcpStream::connect(proxy).unwrap();
+        c.set_read_timeout(Some(PATIENCE)).unwrap();
+        write!(c, "CONNECT {dst} HTTP/1.1\r\n\r\n").unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut b).unwrap();
+            head.push(b[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200 "));
+        c
+    };
+
+    let mut c1 = open_tunnel();
+    let a1: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(a1["connection"], 1);
+    let mut c2 = open_tunnel();
+    let a2: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(a2["connection"], 2);
+
+    // Connect a stalled control client that sends a partial line without `\n`.
+    let mut stalled = UnixStream::connect(&ctl).unwrap();
+    stalled.write_all(b"sta").unwrap();
+
+    // A second control client MUST NOT be blocked by `stalled`, and `close 1`
+    // evicts connection 1 cleanly!
+    assert_eq!(control_cmd(&ctl, "close 1"), vec!["ok 1"]);
+    let mut buf = Vec::new();
+    c1.read_to_end(&mut buf).unwrap();
+    let e1: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(e1["event"], "ended");
+    assert_eq!(e1["connection"], 1);
+    assert_eq!(e1["reason"], "closed");
+
+    // First SIGTERM starts a 30s drain (listener closes while connection 2 stays open).
+    let started = std::time::Instant::now();
+    gate.signal(libc::SIGTERM);
+    thread::sleep(Duration::from_millis(100));
+    assert!(TcpStream::connect(proxy).is_err());
+
+    // Second SIGTERM escalates immediately via Handle::stop() instead of waiting 30s!
+    gate.signal(libc::SIGTERM);
+    c2.read_to_end(&mut buf).unwrap();
+    let e2: serde_json::Value = serde_json::from_str(&gate.line().unwrap()).unwrap();
+    assert_eq!(e2["event"], "ended");
+    assert_eq!(e2["connection"], 2);
+    assert_eq!(e2["reason"], "stopped");
+    assert_eq!(gate.ended().unwrap().0, Some(0));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(!ctl.exists());
+    drop(stalled);
+}
+
+#[test]
+fn stalled_stdout_pipe_does_not_block_proxy_or_clean_shutdown() {
+    use std::process::Stdio;
+
+    let destination = hello_server();
+    let ctl = tmp_path("ctl-stalled.sock");
+    let _ = fs::remove_file(&ctl);
+    let mut child = gate_cmd()
+        .args([
+            "--control",
+            ctl.to_str().unwrap(),
+            "-l",
+            "127.0.0.1:0",
+            "-a",
+            &format!(r#"["{destination}"]"#),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Read only the first line (`listening on ...`) and then STOP reading stdout
+    // so the OS pipe fills up completely under heavy traffic!
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut listening = String::new();
+    stdout.read_line(&mut listening).unwrap();
+    let proxy: SocketAddr = listening
+        .trim()
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Generate > 5,000 events (exceeding the 64 KiB pipe + 4096-line queue).
+    for _ in 0..2_600 {
+        let resp = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
+        assert!(resp.ends_with("hello"));
+    }
+
+    // Even with stdout completely stalled, SIGTERM shuts down promptly (bounded flush).
+    let started = std::time::Instant::now();
+    // SAFETY: valid child PID owned by this test.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(!ctl.exists());
+    drop(stdout);
+}
