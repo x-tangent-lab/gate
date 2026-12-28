@@ -1,0 +1,26 @@
+# gate
+
+> Default-deny HTTP `CONNECT`, plain-HTTP, and SOCKS 5 allowlist proxy Rust library (`x-tangent-lab-gate` -> `use gate`) built on `x-tangent-lab-wire` (Linux and macOS; `AF_VSOCK` Linux-only), with optional `serde` support (`--features serde`) and a `gate` CLI daemon (`--features command`) built on `x-tangent-lab-clic`.
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/README.md): Scope, install snippets, architecture diagram, quick start, platform support matrix, Cargo features, and CLI summary.
+- [docs/README.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/README.md): Documentation index across guide, normative specification, CLI/control reference, and ADRs.
+- [docs/guide.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/guide.md): Decision guide and cookbook recipes for allow/deny rules, `Policy`, `Authenticator`, `Dialer`, upstream proxy chaining, `Handle`/`drain`, `serde`, and the `gate` CLI.
+- [docs/spec.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/spec.md): Normative specification covering HTTP `CONNECT`, plain HTTP, SOCKS 5, rules and local-address enforcement, upstream proxies, reporting, the Rust library API, and repository layout.
+- [docs/reference/cli-and-control.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/reference/cli-and-control.md): Complete `gate` CLI flags, shortcuts, `[proxy]` schema, secret redaction, text/NDJSON output events, `SIGHUP` reload rules, `--control` Unix socket protocol, signals, and exit codes.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/gate/main/llms-full.txt): Single-file concatenated documentation bundle.
+
+## Architecture Decision Records
+
+- [docs/adr/0001-allowlist-default-deny-and-post-dns-local-checks.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/adr/0001-allowlist-default-deny-and-post-dns-local-checks.md): Default-deny allowlist with `deny`-overrides-`allow`, O(1)-indexed `RuleSet`, strict host/HTTP/SOCKS parsing, and post-DNS local-address protection dialing checked IPs directly.
+- [docs/adr/0002-multi-protocol-single-socket-on-wire.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/adr/0002-multi-protocol-single-socket-on-wire.md): First-byte multi-protocol serving on one socket, transport-agnostic `Buffered` handshakes with `prepend`/`prepend_to_client`, and delegating all byte copying to `wire`.
+- [docs/adr/0003-extensible-auth-policy-and-dialer-traits.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/adr/0003-extensible-auth-policy-and-dialer-traits.md): Composable `Authenticator`, `Policy` (with `check_resolved` and per-connection `Overrides`), and `Dialer` traits over sealed validated value types and `#[non_exhaustive]` builders.
+- [docs/adr/0004-opt-in-serde-and-clic-command-daemon.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/adr/0004-opt-in-serde-and-clic-command-daemon.md): Minimal `wire`-only default library, opt-in `serde` and `clic`-powered `command` features with zero-dependency duration parsing, bounded async stdout, and non-blocking `--control` multiplexing.
+
+## Project Policies & Releases
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/CHANGELOG.md): Version history following Keep a Changelog and SemVer.
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/CONTRIBUTING.md): Issues-only contribution policy (bug reports and feature proposals welcome; external pull requests closed).
+- [GOVERNANCE.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/GOVERNANCE.md): Maintainer authority, licensing, and SemVer/compatibility policy.
+- [SECURITY.md](https://raw.githubusercontent.com/x-tangent-lab/gate/main/SECURITY.md): Supported versions and private vulnerability reporting process.
