@@ -44,11 +44,13 @@ fn what_is_written_as_data_is_read_back_the_same() {
     // Credentials redact passwords in Debug output.
     assert!(!format!("{upstream:?}").contains("secret"));
 
-    // Unix and AF_VSOCK upstreams also round-trip via serde.
+    // Unix and (on Linux) AF_VSOCK upstreams also round-trip via serde.
     for text in [
         "http+unix:///run/gate.sock",
         "socks5h+unix://alice:secret@/run/gate.sock",
+        #[cfg(target_os = "linux")]
         "http+vsock://2:3128",
+        #[cfg(target_os = "linux")]
         "socks5+vsock://bob:pw@1:1080",
     ] {
         let up: Upstream = text.parse().unwrap();

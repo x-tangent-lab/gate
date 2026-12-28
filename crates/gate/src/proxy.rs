@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use wire::Keepalive;
 use wire::tcp;
+#[cfg(target_os = "linux")]
 use wire::vsock::VsockStream;
 
 use crate::allow::{self, RuleSet, Verdict};
@@ -62,6 +63,7 @@ impl ClientStream for &UnixStream {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ClientStream for &VsockStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         VsockStream::set_read_timeout(self, dur)
@@ -77,6 +79,7 @@ impl Read for &Outbound {
         match self {
             Outbound::Tcp(stream) => (&*stream).read(buf),
             Outbound::Unix(stream) => (&*stream).read(buf),
+            #[cfg(target_os = "linux")]
             Outbound::Vsock(stream) => (&*stream).read(buf),
         }
     }
@@ -87,6 +90,7 @@ impl Write for &Outbound {
         match self {
             Outbound::Tcp(stream) => (&*stream).write(buf),
             Outbound::Unix(stream) => (&*stream).write(buf),
+            #[cfg(target_os = "linux")]
             Outbound::Vsock(stream) => (&*stream).write(buf),
         }
     }
@@ -95,6 +99,7 @@ impl Write for &Outbound {
         match self {
             Outbound::Tcp(stream) => (&*stream).flush(),
             Outbound::Unix(stream) => (&*stream).flush(),
+            #[cfg(target_os = "linux")]
             Outbound::Vsock(stream) => (&*stream).flush(),
         }
     }
@@ -105,6 +110,7 @@ impl ClientStream for &Outbound {
         match self {
             Outbound::Tcp(stream) => stream.set_read_timeout(dur),
             Outbound::Unix(stream) => stream.set_read_timeout(dur),
+            #[cfg(target_os = "linux")]
             Outbound::Vsock(stream) => stream.set_read_timeout(dur),
         }
     }
@@ -113,6 +119,7 @@ impl ClientStream for &Outbound {
         match self {
             Outbound::Tcp(stream) => stream.peer_label(),
             Outbound::Unix(stream) => stream.peer_label(),
+            #[cfg(target_os = "linux")]
             Outbound::Vsock(stream) => stream.peer_label(),
         }
     }
@@ -163,7 +170,7 @@ impl<S: ClientStream> Buffered<S> {
                 let end = searched + at + END.len();
                 let head = self.buf[self.pos..end].to_vec();
                 self.pos = end;
-                self.clear_read_timeout().ok()?;
+                self.clear_read_timeout();
                 return Some(head);
             }
             if buffered >= max_len {
@@ -249,8 +256,12 @@ impl<S: ClientStream> Buffered<S> {
         }
     }
 
-    pub(crate) fn clear_read_timeout(&self) -> io::Result<()> {
-        self.stream.set_read_timeout(None)
+    /// Best-effort cleanup of the handshake read timeout before handoff to
+    /// `wire` (which switches the socket to non-blocking mode). Ignoring errors
+    /// avoids discarding a complete handshake if a peer-closed Unix socket
+    /// rejects `SO_RCVTIMEO` updates on macOS.
+    pub(crate) fn clear_read_timeout(&self) {
+        let _ = self.stream.set_read_timeout(None);
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -699,6 +710,7 @@ fn dial_upstream(upstream: &Upstream, context: &DialContext<'_>) -> io::Result<O
             Err(unreachable)
         }
         UpstreamTarget::Unix(path) => UnixStream::connect(path).map(Outbound::Unix),
+        #[cfg(target_os = "linux")]
         UpstreamTarget::Vsock(addr) => {
             VsockStream::connect_timeout(*addr, context.connect_limit).map(Outbound::Vsock)
         }

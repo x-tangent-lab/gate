@@ -1,8 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("gate currently only supports Linux");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("gate only supports Linux and macOS");
 
 mod allow;
 #[cfg(feature = "serde")]
@@ -27,6 +27,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use wire::Serving;
+#[cfg(target_os = "linux")]
 use wire::vsock::{VsockListener, VsockStream};
 
 pub use allow::{RuleSet, Verdict, is_local};
@@ -34,6 +35,7 @@ pub use text::{InvalidCredentials, NotADestination, NotAPortSpec, NotARule, NotA
 pub use wire::EndReason;
 pub use wire::Keepalive;
 pub use wire::Stats;
+#[cfg(target_os = "linux")]
 pub use wire::vsock;
 
 /// Default time limit for a client to send its complete proxy request.
@@ -324,6 +326,7 @@ pub enum UpstreamTarget {
     /// Unix domain socket path (`+unix://...`).
     Unix(PathBuf),
     /// Concrete Linux `AF_VSOCK` context ID and port (`+vsock://<cid>:<port>`).
+    #[cfg(target_os = "linux")]
     Vsock(vsock::Addr),
 }
 
@@ -454,6 +457,7 @@ impl Upstream {
     /// Creates an upstream proxy reached over Linux `AF_VSOCK`
     /// (`<scheme>+vsock://<cid>:<port>`). Rejects wildcard CID (`CID_ANY`),
     /// port `0`, and `PORT_ANY`.
+    #[cfg(target_os = "linux")]
     pub fn vsock(scheme: UpstreamScheme, addr: vsock::Addr) -> Result<Upstream, NotAnUpstream> {
         if !text::valid_vsock_upstream(addr) {
             return Err(NotAnUpstream(addr.to_string()));
@@ -488,7 +492,9 @@ impl Upstream {
     pub fn destination(&self) -> Option<&Destination> {
         match &self.target {
             UpstreamTarget::Tcp(dst) => Some(dst),
-            UpstreamTarget::Unix(_) | UpstreamTarget::Vsock(_) => None,
+            UpstreamTarget::Unix(_) => None,
+            #[cfg(target_os = "linux")]
+            UpstreamTarget::Vsock(_) => None,
         }
     }
 
@@ -700,6 +706,7 @@ pub enum Outbound {
     /// Connected Unix domain stream socket.
     Unix(UnixStream),
     /// Connected Linux `AF_VSOCK` stream socket.
+    #[cfg(target_os = "linux")]
     Vsock(VsockStream),
 }
 
@@ -715,6 +722,7 @@ impl From<UnixStream> for Outbound {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<VsockStream> for Outbound {
     fn from(stream: VsockStream) -> Outbound {
         Outbound::Vsock(stream)
@@ -1244,11 +1252,12 @@ impl Server {
 
 /// A listening stream socket that [`Server::serve`], [`serve`], and
 /// [`serve_with`] can accept proxy clients from: [`TcpListener`],
-/// [`UnixListener`], or [`vsock::VsockListener`].
+/// [`UnixListener`], or (on Linux) `vsock::VsockListener`.
 pub trait Listener: sealed::Listen {}
 
 impl Listener for TcpListener {}
 impl Listener for UnixListener {}
+#[cfg(target_os = "linux")]
 impl Listener for VsockListener {}
 
 mod sealed {
@@ -1270,6 +1279,7 @@ mod sealed {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Listen for VsockListener {
         fn start(self, server: Server) -> io::Result<Gate> {
             start_gate(server, |config, each| {
@@ -1635,6 +1645,7 @@ fn carry<C>(
             match stream {
                 Outbound::Tcp(stream) => connection.join(stream),
                 Outbound::Unix(stream) => connection.join(stream),
+                #[cfg(target_os = "linux")]
                 Outbound::Vsock(stream) => connection.join(stream),
             }
         }

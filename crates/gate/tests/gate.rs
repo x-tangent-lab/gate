@@ -16,6 +16,8 @@ use gate::{
     Server, ServerEvent, Upstream, UpstreamScheme,
 };
 
+mod support;
+
 /// Longer than anything here takes, so that a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -174,6 +176,22 @@ fn read_all(mut connection: &TcpStream) -> String {
     let mut all = String::new();
     connection.read_to_string(&mut all).unwrap();
     all
+}
+
+/// Reads until EOF or `ConnectionReset` (which BSD/macOS sends when the peer
+/// force-closes a TCP socket that still has unread bytes in its receive buffer,
+/// e.g. on `max_bytes` or `max_duration` termination).
+fn read_until_close(mut connection: &TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match connection.read(&mut buf) {
+            Ok(0) => return out,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => return out,
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
 }
 
 /// Reads exactly as many bytes as `expected` has.
@@ -695,8 +713,8 @@ fn dropping_it_does_not_wait_for_a_client_that_has_not_asked_yet() {
 fn serves_http_and_socks_over_a_unix_socket_listener() {
     let (http_port, _) = destination(shout);
     let (socks_port, _) = destination(shout);
-    let path = std::env::temp_dir().join(format!("gate-unix-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = support::SocketDir::new("gate", "unix");
+    let path = dir.join("listen.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (sender, reports) = mpsc::channel();
     let gate = gate::serve(
@@ -770,7 +788,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     let mut client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed { .. }));
     client.write_all(b"abcdefghij").unwrap();
-    let got = read_all(&client);
+    let got = read_until_close(&client);
     assert!(got.len() <= 8, "{got:?}");
     let Event::Ended {
         sent,
@@ -800,7 +818,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
             thread::sleep(Duration::from_millis(30));
         }
     });
-    let _ = read_all(&client);
+    let _ = read_until_close(&client);
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(
         case.report().event,
@@ -1173,6 +1191,7 @@ fn handle_closes_individual_connection_updates_rules_and_escalates_drain() {
 
 #[test]
 fn server_builder_isolates_panics_in_decide_and_report_callbacks() {
+    support::silence_expected_panics();
     let (ok_port, _) = destination(shout);
     let (report_panic_port, _) = destination(shout);
     let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
@@ -1186,7 +1205,7 @@ fn server_builder_isolates_panics_in_decide_and_report_callbacks() {
     ]))
     .decide(move |req| {
         if req.destination.port() == 6666 {
-            panic!("boom in policy");
+            panic!("{}boom in policy", support::EXPECTED_PANIC_PREFIX);
         }
         Decision::Defer
     })
@@ -1197,7 +1216,7 @@ fn server_builder_isolates_panics_in_decide_and_report_callbacks() {
             .is_some_and(|d| d.port() == report_panic_port);
         let _ = rep_tx.send(report);
         if should_panic {
-            panic!("boom in report");
+            panic!("{}boom in report", support::EXPECTED_PANIC_PREFIX);
         }
     })
     .on_server_event(move |event| {
@@ -1535,9 +1554,8 @@ fn policy_trait_checks_resolved_ips_and_routes_per_connection() {
 
 #[test]
 fn custom_dialer_routes_destination_to_unix_stream_and_enforces_port_ranges() {
-    let sock_path =
-        std::env::temp_dir().join(format!("gate-custom-dialer-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&sock_path);
+    let dir = support::SocketDir::new("gate", "dialer");
+    let sock_path = dir.join("backend.sock");
     let unix_server = UnixListener::bind(&sock_path).unwrap();
     thread::spawn(move || {
         if let Ok((mut conn, _)) = unix_server.accept() {
@@ -1621,11 +1639,10 @@ fn custom_dialer_routes_destination_to_unix_stream_and_enforces_port_ranges() {
 
 #[test]
 fn forwards_through_unix_http_and_socks5h_upstreams_preserving_server_banner() {
+    let dir = support::SocketDir::new("gate", "up");
     // 1. Mock Unix HTTP upstream sending `200` + server-first banner in one write
     //    (verifies `Buffered` + `wire::Connection::prepend_to_client` over Unix!).
-    let mock_path =
-        std::env::temp_dir().join(format!("gate-unix-up-http-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&mock_path);
+    let mock_path = dir.join("http.sock");
     let mock_listener = UnixListener::bind(&mock_path).unwrap();
     thread::spawn(move || {
         if let Ok((mut conn, _)) = mock_listener.accept() {
@@ -1651,7 +1668,7 @@ fn forwards_through_unix_http_and_socks5h_upstreams_preserving_server_banner() {
             .connect_limit(PATIENCE),
     );
     let (client, st) = inner_http.ask("example.com", 22);
-    assert_eq!(st, 200);
+    assert_eq!(st, 200, "unexpected refusal: {:?}", inner_http.report());
     assert_eq!(read_all(&client), "SSH-2.0-banner\r\n");
     drop(inner_http);
     let _ = std::fs::remove_file(&mock_path);
@@ -1659,9 +1676,7 @@ fn forwards_through_unix_http_and_socks5h_upstreams_preserving_server_banner() {
     // 2. Real outer `Gate` on a Unix socket, inner `Gate` forwarding via `socks5h+unix://`
     //    with RFC 1929 auth to the outer `Gate`!
     let (dst_port, _) = destination(shout);
-    let outer_path =
-        std::env::temp_dir().join(format!("gate-unix-up-socks-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&outer_path);
+    let outer_path = dir.join("socks.sock");
     let outer_listener = UnixListener::bind(&outer_path).unwrap();
     let _outer_gate = Server::new(proxy(&[("127.0.0.1", dst_port)]))
         .authenticator_fn(|u, p| (u == "relay" && p == "pass").then(|| u.to_owned()))

@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+#[cfg(target_os = "linux")]
 use wire::vsock;
 
 use crate::{
@@ -474,6 +475,7 @@ pub(crate) fn normalize_unix_upstream_path(path: PathBuf) -> Option<PathBuf> {
 }
 
 /// Validates a concrete Linux `AF_VSOCK` address for an [`Upstream`].
+#[cfg(target_os = "linux")]
 pub(crate) fn valid_vsock_upstream(addr: vsock::Addr) -> bool {
     addr.cid != vsock::CID_ANY && addr.port != 0 && addr.port != vsock::PORT_ANY
 }
@@ -573,6 +575,7 @@ impl FromStr for Upstream {
                     credentials,
                 })
             }
+            #[cfg(target_os = "linux")]
             Transport::Vsock => {
                 if rest.contains(['/', '?', '#', '\r', '\n']) {
                     return Err(bad());
@@ -594,6 +597,8 @@ impl FromStr for Upstream {
                     credentials,
                 })
             }
+            #[cfg(not(target_os = "linux"))]
+            Transport::Vsock => Err(bad()),
         }
     }
 }
@@ -622,6 +627,7 @@ impl fmt::Display for Upstream {
         let suffix = match &self.target {
             UpstreamTarget::Tcp(_) => "",
             UpstreamTarget::Unix(_) => "+unix",
+            #[cfg(target_os = "linux")]
             UpstreamTarget::Vsock(_) => "+vsock",
         };
         write!(formatter, "{scheme}{suffix}://")?;
@@ -631,6 +637,7 @@ impl fmt::Display for Upstream {
         match &self.target {
             UpstreamTarget::Tcp(dst) => write!(formatter, "{dst}"),
             UpstreamTarget::Unix(path) => write!(formatter, "{}", path.display()),
+            #[cfg(target_os = "linux")]
             UpstreamTarget::Vsock(addr) => write!(formatter, "{}:{}", addr.cid, addr.port),
         }
     }
@@ -780,8 +787,11 @@ mod tests {
             "http+unix://alice:p@ss@/run/gate.sock",
             "socks5h+unix://bob:pw@./gate.sock",
             "socks5+unix://../gate.sock",
+            #[cfg(target_os = "linux")]
             "http+vsock://2:3128",
+            #[cfg(target_os = "linux")]
             "socks5h+vsock://alice:pw@1:1080",
+            #[cfg(target_os = "linux")]
             "socks5+vsock://2:1080",
         ] {
             let parsed: Upstream = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -789,10 +799,17 @@ mod tests {
             assert_eq!(parsed.to_string().parse(), Ok(parsed));
         }
 
-        // Named vsock CIDs normalize to numeric CIDs.
-        let vsock_host: Upstream = "http+vsock://host:3128".parse().unwrap();
-        assert_eq!(vsock_host.to_string(), "http+vsock://2:3128");
-        assert!(vsock_host.destination().is_none());
+        // Named vsock CIDs normalize to numeric CIDs (Linux only).
+        #[cfg(target_os = "linux")]
+        {
+            let vsock_host: Upstream = "http+vsock://host:3128".parse().unwrap();
+            assert_eq!(vsock_host.to_string(), "http+vsock://2:3128");
+            assert!(vsock_host.destination().is_none());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!("http+vsock://2:3128".parse::<Upstream>().is_err());
+        }
 
         for bad in [
             "*:8080",
@@ -932,11 +949,15 @@ mod tests {
         let ux = Upstream::unix(UpstreamScheme::Http, "proxy.sock").unwrap();
         assert_eq!(ux.to_string(), "http+unix://./proxy.sock");
         assert!(Upstream::unix(UpstreamScheme::Http, "/").is_err());
-        let vs = Upstream::vsock(UpstreamScheme::Socks5h, vsock::Addr::new(2, 1080)).unwrap();
-        assert_eq!(vs.to_string(), "socks5h+vsock://2:1080");
-        assert!(
-            Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(vsock::CID_ANY, 80)).is_err()
-        );
-        assert!(Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(2, 0)).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let vs = Upstream::vsock(UpstreamScheme::Socks5h, vsock::Addr::new(2, 1080)).unwrap();
+            assert_eq!(vs.to_string(), "socks5h+vsock://2:1080");
+            assert!(
+                Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(vsock::CID_ANY, 80))
+                    .is_err()
+            );
+            assert!(Upstream::vsock(UpstreamScheme::Http, vsock::Addr::new(2, 0)).is_err());
+        }
     }
 }

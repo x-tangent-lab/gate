@@ -14,25 +14,32 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::mem;
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::ptr;
 use std::str::FromStr;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use clic::{Clic, Format, LogLevel, Outcome, ParseOptions, Secret, Verbosity, Written};
+#[cfg(target_os = "linux")]
 use gate::vsock::{self, VsockListener};
 use gate::{
     Authenticator, Credentials, Gate, Handle, Keepalive, Listener, Proxy, Rule, Server,
     ServerEvent, Stats, Upstream,
 };
-use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+#[cfg(target_os = "linux")]
+use rustix::event::{EventfdFlags, eventfd};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
 use crate::control::{Action, ControlServer};
@@ -183,6 +190,7 @@ clic::impl_value_from_str!(FileMode, "octal mode");
 enum Listen {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    #[cfg(target_os = "linux")]
     Vsock(vsock::Addr),
 }
 
@@ -342,7 +350,7 @@ impl Running {
     /// background threads while continuing to poll `signals` so a second
     /// `SIGINT` or `SIGTERM` escalates immediately via [`Handle::stop`] without
     /// skipping final report delivery or Unix socket cleanup.
-    fn stop(self, signals: &OwnedFd, drain: Option<Option<Duration>>) {
+    fn stop(self, signals: &SignalWatcher, drain: Option<Option<Duration>>) {
         let Running { gates, socket, .. } = self;
         match drain {
             None => drop(gates),
@@ -352,13 +360,13 @@ impl Running {
     }
 }
 
-fn drain_with_escalation(gates: Vec<Gate>, signals: &OwnedFd, timeout: Option<Duration>) {
+fn drain_with_escalation(gates: Vec<Gate>, signals: &SignalWatcher, timeout: Option<Duration>) {
     if gates.is_empty() {
         return;
     }
     let handles: Vec<Handle> = gates.iter().map(Gate::handle).collect();
-    let Ok(done_wake) = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK) else {
-        // Fallback if eventfd cannot be allocated.
+    let Ok(done_wake) = Notify::new() else {
+        // Fallback if the wakeup descriptor cannot be allocated.
         for gate in gates {
             let _ = gate.drain(timeout);
         }
@@ -374,7 +382,7 @@ fn drain_with_escalation(gates: Vec<Gate>, signals: &OwnedFd, timeout: Option<Du
         for worker in workers {
             let _ = worker.join();
         }
-        notify_eventfd(&notify_fd);
+        notify_fd.notify();
     });
     let Ok(drainer) = spawned else {
         for handle in &handles {
@@ -405,7 +413,7 @@ fn drain_with_escalation(gates: Vec<Gate>, signals: &OwnedFd, timeout: Option<Du
             break;
         }
         if sig_ready
-            && let Some(sig) = read_signal(signals)
+            && let Some(sig) = signals.read_signal()
             && sig != libc::SIGHUP as u32
             && !escalated
         {
@@ -451,11 +459,10 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|p| p.0.components().collect::<PathBuf>());
 
-    // Block SIGINT, SIGTERM, and SIGHUP before any serving or writer thread is
-    // spawned so every thread inherits the mask and this thread receives them
-    // via `signalfd`.
-    let signals = match watch_signals() {
-        Ok(fd) => fd,
+    // Install SIGINT, SIGTERM, and SIGHUP handling before any serving or writer
+    // thread is spawned (`signalfd` on Linux, self-pipe handler on macOS).
+    let signals = match SignalWatcher::new() {
+        Ok(watcher) => watcher,
         Err(error) => {
             eprintln!("gate: {error}");
             return ExitCode::FAILURE;
@@ -507,11 +514,21 @@ fn validate(cli: Cli) -> Result<Checked, String> {
 
 fn parse_listen(written: &Written) -> Result<Listen, String> {
     if written.text.starts_with("vsock://") {
-        let addr: vsock::Addr = written
-            .text
-            .parse()
-            .map_err(|err| format!("invalid `listen` `{}`: {err}", written.text))?;
-        return Ok(Listen::Vsock(addr));
+        #[cfg(target_os = "linux")]
+        {
+            let addr: vsock::Addr = written
+                .text
+                .parse()
+                .map_err(|err| format!("invalid `listen` `{}`: {err}", written.text))?;
+            return Ok(Listen::Vsock(addr));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(format!(
+                "invalid `listen` `{}`: `vsock://` is only supported on Linux",
+                written.text
+            ));
+        }
     }
     if written.text.starts_with(['/', '.']) {
         let path: PathBuf = written.resolve().components().collect();
@@ -673,6 +690,7 @@ fn startup(
             )?;
             (vec![gate], Some(file), place)
         }
+        #[cfg(target_os = "linux")]
         Listen::Vsock(addr) => {
             let listener = VsockListener::bind(addr).map_err(|err| format!("{addr}: {err}"))?;
             let place = listener.local_addr()?.to_string();
@@ -701,7 +719,7 @@ fn startup(
 }
 
 fn run_event_loop(
-    signals: &OwnedFd,
+    signals: &SignalWatcher,
     mut control: Option<&mut ControlServer>,
     running: &mut Running,
     has_config_files: bool,
@@ -728,7 +746,7 @@ fn run_event_loop(
         drop(watch);
 
         if sig_ready {
-            match read_signal(signals) {
+            match signals.read_signal() {
                 Some(sig) if sig == libc::SIGHUP as u32 => {
                     if !has_config_files {
                         eprintln!("gate: SIGHUP ignored: no config file was given");
@@ -790,57 +808,226 @@ pub(crate) fn listen_at(path: &Path, mode: Option<u32>) -> io::Result<(UnixListe
     Ok((listener, file))
 }
 
-/// Blocks `SIGINT`, `SIGTERM`, and `SIGHUP` for this process and returns a
-/// non-blocking `signalfd` that receives them.
-fn watch_signals() -> io::Result<OwnedFd> {
-    // SAFETY: `sigset_t` is initialized by `sigemptyset` and populated with
-    // standard signals before passing to `pthread_sigmask` and `signalfd`.
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&raw mut mask) != 0
-            || libc::sigaddset(&raw mut mask, libc::SIGINT) != 0
-            || libc::sigaddset(&raw mut mask, libc::SIGTERM) != 0
-            || libc::sigaddset(&raw mut mask, libc::SIGHUP) != 0
+/// Non-blocking wakeup descriptor for drain completion (`eventfd` on Linux,
+/// non-blocking close-on-exec self-pipe on macOS).
+struct Notify {
+    #[cfg(target_os = "linux")]
+    fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: OwnedFd,
+}
+
+impl Notify {
+    fn new() -> io::Result<Notify> {
+        #[cfg(target_os = "linux")]
         {
-            return Err(io::Error::last_os_error());
+            let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+            Ok(Notify { fd })
         }
-        let err = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut());
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = pipe_cloexec_nonblock()?;
+            Ok(Notify { read_fd, write_fd })
         }
-        let fd = libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedFd::from_raw_fd(fd))
     }
-}
 
-/// Reads one pending signal number from `signals`, or `None` if nothing is ready.
-fn read_signal(signals: &OwnedFd) -> Option<u32> {
-    let mut raw = [0u8; size_of::<libc::signalfd_siginfo>()];
-    loop {
-        match rustix::io::read(signals, &mut raw) {
-            Ok(n) if n == raw.len() => {
-                // SAFETY: `raw` holds a complete `signalfd_siginfo` written by the kernel.
-                let info: libc::signalfd_siginfo =
-                    unsafe { ptr::read_unaligned(raw.as_ptr().cast()) };
-                return Some(info.ssi_signo);
+    fn notify(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let one = 1u64.to_ne_bytes();
+            loop {
+                match rustix::io::write(&self.fd, &one) {
+                    Ok(_) | Err(Errno::AGAIN) => return,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
             }
-            Ok(_) => return None,
-            Err(Errno::INTR) => {}
-            Err(_) => return None,
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let one = [1u8];
+            loop {
+                match rustix::io::write(&self.write_fd, &one) {
+                    Ok(_) | Err(Errno::AGAIN) => return,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
         }
     }
 }
 
-fn notify_eventfd(fd: &OwnedFd) {
-    let one = 1u64.to_ne_bytes();
-    loop {
-        match rustix::io::write(fd, &one) {
-            Ok(_) | Err(Errno::AGAIN) => return,
-            Err(Errno::INTR) => {}
-            Err(_) => return,
+impl AsFd for Notify {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            self.fd.as_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_fd()
         }
     }
+}
+
+/// Delivers `SIGINT`, `SIGTERM`, and `SIGHUP` to the main `poll` loop
+/// (`signalfd` on Linux, async-signal-safe self-pipe handler on macOS).
+struct SignalWatcher {
+    #[cfg(target_os = "linux")]
+    fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    _write_fd: OwnedFd,
+}
+
+#[cfg(not(target_os = "linux"))]
+static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(not(target_os = "linux"))]
+extern "C" fn handle_signal(sig: libc::c_int) {
+    let fd = SIGNAL_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = sig as u8;
+        // SAFETY: `write(2)` is async-signal-safe and `byte` lives on the stack.
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for SignalWatcher {
+    fn drop(&mut self) {
+        SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+    }
+}
+
+impl SignalWatcher {
+    fn new() -> io::Result<SignalWatcher> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `sigset_t` is initialized by `sigemptyset` and populated with
+            // standard signals before passing to `pthread_sigmask` and `signalfd`.
+            unsafe {
+                let mut mask: libc::sigset_t = mem::zeroed();
+                if libc::sigemptyset(&raw mut mask) != 0
+                    || libc::sigaddset(&raw mut mask, libc::SIGINT) != 0
+                    || libc::sigaddset(&raw mut mask, libc::SIGTERM) != 0
+                    || libc::sigaddset(&raw mut mask, libc::SIGHUP) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let err = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut());
+                if err != 0 {
+                    return Err(io::Error::from_raw_os_error(err));
+                }
+                let fd =
+                    libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(SignalWatcher {
+                    fd: OwnedFd::from_raw_fd(fd),
+                })
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::fd::AsRawFd;
+            let (read_fd, write_fd) = pipe_cloexec_nonblock()?;
+            SIGNAL_WRITE_FD.store(write_fd.as_raw_fd(), Ordering::Release);
+            // SAFETY: `sigaction` installs an async-signal-safe handler writing
+            // one byte to the non-blocking self-pipe.
+            unsafe {
+                let mut action: libc::sigaction = mem::zeroed();
+                action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+                action.sa_flags = 0;
+                if libc::sigemptyset(&raw mut action.sa_mask) != 0 {
+                    SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                    return Err(io::Error::last_os_error());
+                }
+                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    if libc::sigaction(sig, &raw const action, std::ptr::null_mut()) != 0 {
+                        SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+            Ok(SignalWatcher {
+                read_fd,
+                _write_fd: write_fd,
+            })
+        }
+    }
+
+    fn read_signal(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut raw = [0u8; size_of::<libc::signalfd_siginfo>()];
+            loop {
+                match rustix::io::read(&self.fd, &mut raw) {
+                    Ok(n) if n == raw.len() => {
+                        // SAFETY: `raw` holds a complete `signalfd_siginfo` written by the kernel.
+                        let info: libc::signalfd_siginfo =
+                            unsafe { ptr::read_unaligned(raw.as_ptr().cast()) };
+                        return Some(info.ssi_signo);
+                    }
+                    Ok(_) => return None,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut byte = [0u8; 1];
+            loop {
+                match rustix::io::read(&self.read_fd, &mut byte) {
+                    Ok(1) => return Some(u32::from(byte[0])),
+                    Ok(_) => return None,
+                    Err(Errno::INTR) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+}
+
+impl AsFd for SignalWatcher {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            self.fd.as_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_fd()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pipe_cloexec_nonblock() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` succeeded and returned two freshly opened descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [&read_fd, &write_fd] {
+        use std::os::fd::AsRawFd;
+        let raw = fd.as_raw_fd();
+        // SAFETY: `F_SETFD` and `FIONBIO` are safe on valid pipe fds.
+        if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let on: libc::c_int = 1;
+        if unsafe { libc::ioctl(raw, libc::FIONBIO, &raw const on) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((read_fd, write_fd))
 }

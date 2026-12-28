@@ -121,9 +121,7 @@ pub(crate) fn read<S: ClientStream>(
     };
     let port = u16::from_be_bytes(array(client, deadline, identity.clone())?);
     // The limit was for the request only.
-    client
-        .clear_read_timeout()
-        .map_err(|_| unreadable(identity.clone()))?;
+    client.clear_read_timeout();
     if version != VERSION || port == 0 {
         return Err(unreadable(identity));
     }
@@ -329,7 +327,7 @@ pub(crate) fn connect_upstream<S: ClientStream>(
             ));
         }
     }
-    upstream.clear_read_timeout()?;
+    upstream.clear_read_timeout();
     Ok(upstream.into_leftover())
 }
 
