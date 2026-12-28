@@ -1,56 +1,98 @@
-# CI description for this repository, run by a pinned cimple release.
+# Single-source CI description for this repository, run by a pinned public
+# `cimple` release binary on GitHub-hosted runners and developer machines.
 
 files:
-  rust-core = [./src/**, ./Cargo.toml, ./Cargo.lock]
-  rust-all = [./src/**, ./tests/**, ./README.md, ./Cargo.toml, ./Cargo.lock]
+  lib = [
+    ./crates/gate/src/**,
+    not ./crates/gate/src/main.rs,
+    not ./crates/gate/src/control.rs,
+    not ./crates/gate/src/output.rs,
+    ./Cargo.toml,
+    ./crates/gate/Cargo.toml,
+    ./Cargo.lock,
+    ./rust-toolchain.toml,
+    ./deny.toml,
+  ]
+  cmd = [
+    ./crates/gate/src/main.rs,
+    ./crates/gate/src/control.rs,
+    ./crates/gate/src/output.rs,
+    ./crates/gate/src/duration.rs,
+  ]
+  crate = [lib, cmd]
+  all-rust = [crate, ./crates/gate/tests/**, ./README.md]
 
 groups:
-  quick = [fmt-rust, fmt-cimple, rustdoc]
-  rust = [clippy, test-rust]
-  stress = [test-stress, test-release]
-  bench = [bench-release]
+  quick = [fmt-rust, fmt-cimple, cargo-deny, rustdoc]
+  checks = [clippy, test-unit, test-doc, test-suite, test-data, test-command, test-musl, package]
+  deep = [test-release]
+  benchmarks = [bench]
 
 defaults:
   timeout = 10m
 
-step fmt-rust [rust-all]:
+step fmt-rust [all-rust]:
   $ cargo fmt --check
 
 step fmt-cimple [./ci.cimple]:
   $ cimple fmt --check ci.cimple
 
-step clippy [rust-all] (fmt-rust):
+step cargo-deny [./Cargo.toml, ./crates/gate/Cargo.toml, ./Cargo.lock, ./deny.toml]:
+  $ cargo deny check
+
+step clippy [all-rust] (fmt-rust):
   matrix:
     axes:
       features:
         default = ""
-        all = "--all-features"
         serde = "--features serde"
         command = "--features command"
-  $ cargo clippy --locked {{features}} --all-targets -- --deny warnings
+        all = "--all-features"
+  $ cargo clippy --workspace --locked {{features}} --all-targets -- --deny warnings
 
-step rustdoc [rust-core, ./README.md] (clippy):
+step rustdoc [crate, ./README.md] (clippy):
   env = { RUSTDOCFLAGS = "-D warnings" }
-  $ cargo doc --all-features --no-deps --locked
+  $ cargo doc --workspace --locked --no-deps
+  $ cargo doc --workspace --locked --all-features --no-deps
 
-step test-rust [rust-all] (clippy):
+step test-unit [crate] (clippy):
   matrix:
     axes:
       features:
         default = ""
-        all = "--all-features"
         serde = "--features serde"
         command = "--features command"
-  $ cargo test --locked {{features}}
+        all = "--all-features"
+  $ cargo test --workspace --locked --lib --bins {{features}}
 
-# Heavy stress, release, and benchmark checks: run when their test files change
-# on a PR, and unconditionally on `main` (`--everything`) or `--only @stress`/`@bench`.
+step test-doc [lib, ./README.md] (clippy):
+  $ cargo test --workspace --locked --doc
 
-step test-stress [./tests/stress.rs] (clippy):
-  $ cargo test --locked --all-features --test stress -- --nocapture
+step test-suite [lib, ./crates/gate/tests/{{suite}}.rs] (clippy):
+  matrix:
+    axes:
+      suite = [gate, stress]
+  $ cargo test --workspace --locked --test {{suite}}
+
+step test-data [lib, ./crates/gate/tests/data.rs] (clippy):
+  $ cargo test --workspace --locked --features serde --test data
+
+step test-command [crate, ./crates/gate/tests/command.rs, ./crates/gate/tests/trial/**] (clippy):
+  $ cargo test --workspace --locked --features command --test command
+
+step test-musl [crate, ./crates/gate/tests/**] (clippy):
+  $ rustup target add x86_64-unknown-linux-musl
+  $ cargo test -p x-tangent-lab-gate --target x86_64-unknown-linux-musl --locked --all-features
+
+step package [crate, ./README.md, ./LICENSE-MIT, ./LICENSE-APACHE] (clippy):
+  $ rm -rf "${CARGO_TARGET_DIR:-target}/package-verify" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/x-tangent-lab-gate-*
+  $ cargo package --workspace --target-dir "${CARGO_TARGET_DIR:-target}/package-verify"
+
+# Heavy release and benchmark steps: run on a PR when their own files change,
+# and unconditionally on `main` (`--everything`) or via `--only @deep` / `@benchmarks`.
 
 step test-release [] (clippy):
-  $ cargo test --locked --release --all-features
+  $ cargo test --workspace --locked --release --all-features
 
-step bench-release [./tests/bench.rs] (clippy):
-  $ cargo test --locked --release --all-features --test bench -- --ignored --nocapture --test-threads=1
+step bench [./crates/gate/tests/bench.rs] (@checks, @deep):
+  $ cargo test --workspace --locked --release --all-features --test bench -- --ignored --nocapture --test-threads=1
