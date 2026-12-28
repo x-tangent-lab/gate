@@ -178,6 +178,22 @@ fn read_all(mut connection: &TcpStream) -> String {
     all
 }
 
+/// Reads until EOF or `ConnectionReset` (which BSD/macOS sends when the peer
+/// force-closes a TCP socket that still has unread bytes in its receive buffer,
+/// e.g. on `max_bytes` or `max_duration` termination).
+fn read_until_close(mut connection: &TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match connection.read(&mut buf) {
+            Ok(0) => return out,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => return out,
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+}
+
 /// Reads exactly as many bytes as `expected` has.
 fn read_as_many(mut connection: &TcpStream, expected: &str) -> String {
     let mut bytes = vec![0u8; expected.len()];
@@ -772,7 +788,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
     let mut client = case.open(port);
     assert!(matches!(case.report().event, Event::Allowed { .. }));
     client.write_all(b"abcdefghij").unwrap();
-    let got = read_all(&client);
+    let got = read_until_close(&client);
     assert!(got.len() <= 8, "{got:?}");
     let Event::Ended {
         sent,
@@ -802,7 +818,7 @@ fn enforces_max_bytes_max_duration_source_and_reports_stats_on_drain() {
             thread::sleep(Duration::from_millis(30));
         }
     });
-    let _ = read_all(&client);
+    let _ = read_until_close(&client);
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(
         case.report().event,
@@ -1652,7 +1668,7 @@ fn forwards_through_unix_http_and_socks5h_upstreams_preserving_server_banner() {
             .connect_limit(PATIENCE),
     );
     let (client, st) = inner_http.ask("example.com", 22);
-    assert_eq!(st, 200);
+    assert_eq!(st, 200, "unexpected refusal: {:?}", inner_http.report());
     assert_eq!(read_all(&client), "SSH-2.0-banner\r\n");
     drop(inner_http);
     let _ = std::fs::remove_file(&mock_path);

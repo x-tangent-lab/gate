@@ -170,7 +170,7 @@ impl<S: ClientStream> Buffered<S> {
                 let end = searched + at + END.len();
                 let head = self.buf[self.pos..end].to_vec();
                 self.pos = end;
-                self.clear_read_timeout().ok()?;
+                self.clear_read_timeout();
                 return Some(head);
             }
             if buffered >= max_len {
@@ -256,8 +256,12 @@ impl<S: ClientStream> Buffered<S> {
         }
     }
 
-    pub(crate) fn clear_read_timeout(&self) -> io::Result<()> {
-        self.stream.set_read_timeout(None)
+    /// Best-effort cleanup of the handshake read timeout before handoff to
+    /// `wire` (which switches the socket to non-blocking mode). Ignoring errors
+    /// avoids discarding a complete handshake if a peer-closed Unix socket
+    /// rejects `SO_RCVTIMEO` updates on macOS.
+    pub(crate) fn clear_read_timeout(&self) {
+        let _ = self.stream.set_read_timeout(None);
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
