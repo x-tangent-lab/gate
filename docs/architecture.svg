@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="880" height="310" role="img" aria-labelledby="title desc">
+  <title id="title">gate architecture</title>
+  <desc id="desc">TCP, Unix, and Linux AF_VSOCK listeners accept HTTP CONNECT, plain HTTP, and SOCKS 5 clients on one socket, authenticate and evaluate them through an O(1)-indexed RuleSet or custom Policy with post-DNS local-address checks, dial directly or via HTTP/SOCKS 5 upstream proxies, and hand off byte copying to wire's epoll/kqueue data plane.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4f46e5"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+      .kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }
+      .h2 { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .body { font-size: 11px; fill: #475569; }
+      .code { font-size: 10.5px; fill: #334155; }
+      .foot { font-size: 10.5px; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Container card -->
+  <rect x="1" y="1" width="878" height="308" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Top bar: Listeners & Client Protocols -->
+  <rect x="24" y="20" width="832" height="44" rx="9" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="42" y="46" class="sans kicker" fill="#3730a3">CLIENTS &amp; SOCKETS</text>
+  <line x1="184" y1="30" x2="184" y2="54" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="292" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">TCP</tspan> · <tspan font-weight="700">Unix</tspan> · <tspan font-weight="700">AF_VSOCK</tspan></text>
+  <text x="404" y="46" text-anchor="middle" class="sans body" fill="#818cf8">|</text>
+  <text x="506" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">HTTP CONNECT</tspan></text>
+  <text x="598" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
+  <text x="676" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">Plain HTTP</tspan></text>
+  <text x="748" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
+  <text x="804" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">SOCKS 5</tspan></text>
+
+  <!-- Drop arrows -->
+  <line x1="150" y1="64" x2="150" y2="86" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="440" y1="64" x2="440" y2="86" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="730" y1="64" x2="730" y2="86" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Column 1: Request & Policy Pipeline -->
+  <text x="24" y="104" class="sans kicker" fill="#64748b">DECISION PIPELINE</text>
+
+  <rect x="24" y="114" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="134" class="sans h2" style="font-size:11.5px">1. Sniff &amp; Auth</text>
+  <text x="258" y="134" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">407 Basic · RFC 1929</text>
+
+  <rect x="24" y="152" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="172" class="sans h2" style="font-size:11.5px">2. RuleSet / Policy</text>
+  <text x="258" y="172" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">deny &gt; allow · O(1)</text>
+
+  <rect x="24" y="190" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="210" class="sans h2" style="font-size:11.5px">3. Post-DNS Check</text>
+  <text x="258" y="210" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">no SSRF · checked IP</text>
+
+  <rect x="24" y="228" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="38" y="248" class="sans h2" style="font-size:11.5px">4. Dial / Upstream</text>
+  <text x="258" y="248" text-anchor="end" class="mono code" style="font-size:9.5px;fill:#64748b">direct · HTTP · SOCKS5</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="274" y1="187" x2="306" y2="187" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: Data Plane (wire) & Reporting -->
+  <text x="312" y="104" class="sans kicker" fill="#0f766e">WIRE DATA PLANE &amp; EVENTS</text>
+  <rect x="312" y="114" width="256" height="146" rx="10" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.5"/>
+
+  <rect x="326" y="128" width="228" height="52" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="340" y="148" class="sans h2" style="font-size:12px">Event-Loop Byte Copy</text>
+  <text x="340" y="166" class="mono code" style="font-size:9.5px;fill:#0f766e">Linux: epoll+splice · macOS: kqueue</text>
+
+  <line x1="440" y1="180" x2="440" y2="194" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+
+  <rect x="326" y="197" width="228" height="50" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="340" y="217" class="sans h2" style="font-size:12px">Reports, Limits &amp; Handle</text>
+  <text x="340" y="235" class="mono code" style="font-size:9.5px;fill:#475569">Allowed · Refused · Ended · reload</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="570" y1="187" x2="602" y2="187" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Column 3: Surfaces -->
+  <text x="608" y="104" class="sans kicker" fill="#b45309">LIBRARY &amp; COMMAND</text>
+
+  <rect x="608" y="114" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+  <text x="624" y="137" class="sans h2" style="font-size:12px">Rust Library (default + serde)</text>
+  <text x="624" y="155" class="mono code" style="font-size:9.5px;fill:#92400e">Server · Policy · Dialer · Handle</text>
+  <text x="624" y="171" class="sans body" style="font-size:10px">Default deps: wire only</text>
+
+  <rect x="608" y="192" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
+  <text x="624" y="215" class="sans h2" style="font-size:12px">gate CLI (--features command)</text>
+  <text x="624" y="233" class="mono code" style="font-size:9.5px;fill:#92400e">clic · SIGHUP reload · --control</text>
+  <text x="624" y="249" class="mono code" style="font-size:9.5px;fill:#92400e">SO_REUSEPORT · text/NDJSON · drain</text>
+
+  <!-- Footer caption -->
+  <line x1="24" y1="280" x2="856" y2="280" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="440" y="297" text-anchor="middle" class="sans foot">Default-deny HTTP &amp; SOCKS 5 allowlist proxy for Linux and macOS — <tspan class="mono" fill="#0f766e">O(1)</tspan> rule lookup and <tspan class="mono" fill="#0f766e">O(1)</tspan> threads per listener.</text>
+</svg>

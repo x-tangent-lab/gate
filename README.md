@@ -1,95 +1,30 @@
 # gate
 
-Connect each connection accepted on a socket to its destination, or refuse it, and copy the bytes both ways.
+[![CI](https://github.com/x-tangent-lab/gate/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/gate/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-gate)](https://crates.io/crates/x-tangent-lab-gate)
+[![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-gate)](https://docs.rs/x-tangent-lab-gate)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](https://github.com/x-tangent-lab/gate/blob/main/LICENSE-MIT)
 
-## Scope
+Connect each connection accepted on a socket to its destination, or refuse it, and copy the bytes both ways — a default-deny HTTP `CONNECT`, plain-HTTP, and SOCKS 5 allowlist proxy library built on [`wire`](https://github.com/x-tangent-lab/wire), with optional `serde` support and a `gate` CLI daemon powered by [`clic`](https://github.com/x-tangent-lab/clic).
 
-- Serve any listening stream socket it is given — **TCP**, **Unix domain socket**, or **Linux `AF_VSOCK`** — in whatever network that socket lives, on `wire`'s `epoll` + `splice(2)` loop.
-- Serve three kinds of client on that same socket: HTTP `CONNECT host:port` (`HTTPS_PROXY`), plain HTTP forward-proxy requests (`GET http://example.com/`, `HTTP_PROXY`), and SOCKS 5 (`ALL_PROXY=socks5h://...`, auto-detected from the first byte).
-- Pass a plain-HTTP page request on to its server in origin form (with the path from the URL, `Host:` set strictly from the URL, proxy and `Connection`-nominated hop-by-hop headers stripped, and `Connection: close`), carrying one request per connection.
-- Decide each connection by validated, O(1)-indexed **`allow` and `deny` rules** (names, `*.domain`, canonical IPs, IPv4/IPv6 CIDR subnets, `*`, and single ports, inclusive port ranges `8000-8999`, or `*`) where **`deny` always overrides `allow`**, or via a caller-supplied **`Policy` trait** (`Server::policy` / `Server::decide` / `serve_with`) with per-connection transport/routing `Overrides` (`idle_limit`, `max_duration`, `max_bytes`, `keepalive`, `source`, `through`) and optional post-DNS `check_resolved`.
-- Optionally authenticate clients via the **`Authenticator` trait** (`Server::authenticator` / `Server::authenticator_fn`) using HTTP Basic (`407 Proxy Authentication Required`) or SOCKS 5 RFC 1929 username/password auth, propagating `identity` to `Request` and `Report`.
-- Look names up on its own side so clients need no name service, or plug in a custom **`Dialer` trait** (`Server::dialer`, defaulting to `DirectDialer`) returning any `wire::Stream` (`TcpStream`, `UnixStream`, or `VsockStream`).
-- Reach local or private addresses (`127.0.0.0/8`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/broadcast, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and IPv4-mapped forms) only when explicitly permitted by an IP or CIDR `allow` rule (or `Policy::check_resolved`) — never via `*` — and connect directly to the checked address.
-- Forward allowed connections through an upstream **HTTP** (`http://`, `http+unix://`, `http+vsock://`, with optional Basic `Proxy-Authorization`) or **SOCKS 5** (`socks5h://` remote DNS or `socks5://` local DNS, plus `+unix://` and `+vsock://` transports, with optional RFC 1929 auth) proxy when configured.
-- Enforce concurrency (`max_connections`) and per-connection transport controls (`idle_limit`, `max_duration`, `max_bytes`, TCP `keepalive`, and outbound `source` IP).
-- Report rich connection lifecycle events (`connection`, `peer`, `identity`, `protocol`, `destination`, `Allowed { resolved }`, `Refused(Refusal)`, and `Ended { sent, received, duration, reason }`), isolate callback panics with `Server::on_server_event`, and expose live atomic `Stats`.
-- Control a running or draining gate from any thread via `Gate::handle()` (`allow`, `deny`, `rules`, `current_rules`, `stats`, `close`, `stop`), gracefully `drain(timeout)` active connections, or stop immediately on `Drop`.
+![gate architecture](https://raw.githubusercontent.com/x-tangent-lab/gate/main/docs/architecture.svg)
 
-It is built on the `wire` crate, which serves sockets on `epoll` + `splice(2)`. `gate` adds what a proxy is: request parsing, policy/rule evaluation, dialing, protocol answers, and structured reporting.
+## Install
 
-## What it does not do
-
-- Terminate TLS or inspect payloads beyond the head of a plain-HTTP page request.
-- Carry UDP, or traffic of a program that does not speak HTTP proxy or SOCKS 5.
-- Check resolved IPs when delegating remote DNS to an `http://` or `socks5h://` upstream proxy (`socks5://` resolves locally and applies `deny` and local-address checks).
-- Support SOCKS `BIND` / `UDP ASSOCIATE`, GSSAPI / custom SOCKS auth methods beyond no-auth and RFC 1929 username/password, or speak SOCKS 4.
-
-## What it must not know
-
-Sandboxes, agents, or anything of a project that uses it. A caller gives it a listening socket and rules or policy. Where the socket lives and who connects to it is the caller's business.
-
-## The command
-
-The crate is a library and a root command configured via `clic` 2.1 (`overrides = "both"`): `.toml` or `.json` files via `-c`/`--config`, `GATE_*` environment variables, and `--flag` or `key=value` CLI overrides.
-
-```text
-gate -c gate.toml
-gate -c gate.toml --proxy.idle-limit 5m --format json -d 5s
-gate -l 127.0.0.1:3128 -a '["example.com:443"]'
-gate --control /run/gate.ctl -l ./proxy.sock mode=0660
+```toml
+[dependencies]
+gate = { package = "x-tangent-lab-gate", version = "0.1.0" }
 ```
 
-**Global options**
+```bash
+cargo install x-tangent-lab-gate --features command
+```
 
-- `-q`, `--quiet`: suppress normal stdout event lines.
-- `--format text|json`: plain-text lines (`text`, default) or NDJSON event objects (`json`). Stdout is written on a dedicated thread with a bounded 4,096-line queue so a stalled stdout pipe never blocks connections (overflow lines are counted and reported via `dropped N lines` / `{"event":"dropped","count":N}`).
-- `-d`, `--drain <duration>`: on `SIGINT`/`SIGTERM`, stop accepting new connections and wait up to `<duration>` for active connections to finish before force-closing; a second `SIGINT`/`SIGTERM` escalates immediately via `Handle::stop()` while still flushing final reports and cleaning up sockets.
-- `--control <path>`: bind an owner-only (`0o600`) non-blocking multiplexed Unix control socket (up to 64 concurrent clients) for live `rules`, `allow`, `deny`, `stats`, `close`, and `drain` commands.
-- Short shortcuts: `-l`/`--listen`, `-w`/`--workers`, `-d`/`--drain`, `-a`/`--allow` (remapped to `proxy.allow`).
-- Built-in `clic` flags: `-h`/`--help`, `-V`/`--version`, `-c`/`--config <file>` (repeatable), `--unset <path>`, `--print-config [toml|json]` (redacting `through_password` and `client_password`), `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`.
+Prebuilt Linux (`x86_64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`) CLI binaries are attached to [GitHub Releases](https://github.com/x-tangent-lab/gate/releases). Supports Linux and macOS (`AF_VSOCK` is Linux-only).
 
-**Configuration keys**
+## Quick Start
 
-- `listen`: IP:port (port `0` picks a free port), Unix socket path starting with `/` or `.`, or `vsock://<cid>:<port>`.
-- `workers`: independent `SO_REUSEPORT` `epoll` loops for a TCP listener (default `1`).
-- `mode`: octal permission bits (`0000`–`0777`, e.g. `"0660"`) for a listening Unix socket.
-- `[proxy]`:
-  - `allow`: list of allowed rules (`"example.com:443"`, `"example.com:8000-8999"`, `"*.example.com:*"`, `"192.0.2.7:443"`, `"[2001:db8::7]:443"`, `"10.0.0.0/8:443"`, `"[fc00::/7]:*"`, `"*:443"`, `"*:*"`). Default `[]`.
-  - `deny`: list of denied rules (always overrides `allow`, both on requested hosts and resolved IPs). Default `[]`.
-  - `request_limit`: whole-request timeout (default `"10s"`).
-  - `connect_limit`: per-address connect timeout (default `"10s"`).
-  - `max_connections`: concurrency cap across workers (default `64`).
-  - `idle_limit`: quiet timeout across both directions (optional).
-  - `max_duration`: hard lifetime ceiling per connection (optional).
-  - `max_bytes`: cumulative byte cap across both directions per connection (optional).
-  - `keepalive`: TCP keepalive idle duration (`Keepalive::from_idle`, optional).
-  - `source`: local IP address to bind outbound TCP connections to (optional).
-  - `through`: upstream proxy (`"[http|socks5h|socks5][+unix|+vsock]://[user:pass@]<target>"`, optional).
-  - `through_username` / `through_password`: separate upstream credentials (`through_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__THROUGH_PASSWORD`).
-  - `client_username` / `client_password`: require clients to authenticate via HTTP Basic (`407`) or SOCKS 5 RFC 1929 (`client_password` is a `clic::Secret`, redacted in `--print-config` and configurable via `GATE_PROXY__CLIENT_PASSWORD`; rotatable via `SIGHUP`).
-
-**Signals & live control**
-
-- **`SIGINT` / `SIGTERM`**: stop cleanly (draining up to `--drain` if set; a second `SIGINT`/`SIGTERM` escalates an active drain immediately), flush all final `ended` reports, remove Unix socket files created by the process, and exit `0`.
-- **`SIGHUP`**: reload `-c`/`--config` files (with startup env/CLI overrides) to swap `allow`/`deny` rules, rotate `client_username`/`client_password`, and update Unix socket `mode` in place without ending active connections, printing `reloaded` (or logging `reload failed` while keeping existing rules active). Ignored with a notice when started without config files.
-- **`--control <path>` line protocol**:
-  - `rules` → `ok <allow_count> <deny_count>` followed by `allow <rule>` and `deny <rule>` lines
-  - `allow [<rule>...]` → `ok <count>` or `err <reason>`
-  - `deny [<rule>...]` → `ok <count>` or `err <reason>`
-  - `stats` → `ok active=<n> accepted=<n> joined=<n> sent=<n> received=<n>`
-  - `close <connection>` → `ok <connection>` or `err <reason>` (evicts one connection with `reason: "closed"`)
-  - `drain [<duration>]` → `ok draining` and graceful shutdown
-
-**In a build**, no optional features are enabled by default (`default = []`), so library consumers depend on `wire` alone. Build the `gate` binary with `--features command` (`clic`, `humantime`, `libc`, `rustix`, no `serde`). The optional `serde` feature enables serialization/deserialization of `Proxy`, `Rule`, `Destination`, `Upstream`, and `Report`.
-
-## Requirements
-
-Linux (`epoll`, `splice`, `eventfd`, `signalfd`, `SO_REUSEPORT`, `AF_VSOCK`).
-
-## Examples
-
-Each example is a file with shell commands, followed by the same capability with the library folded below. `cargo test` runs the library code as documentation tests.
+Each example is a file with shell commands, followed by the same capability with the library folded below. `cargo test --doc` runs the Rust examples below.
 
 ### Let listed destinations through, deny overrides, and chain proxies
 
@@ -329,3 +264,51 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 </details>
+
+## Scope
+
+- **Multi-protocol single-socket serving:** accept HTTP `CONNECT` (`HTTPS_PROXY`), plain-HTTP forward-proxy requests (`HTTP_PROXY`, rewritten in origin form with hop-by-hop headers stripped and `Host:` derived strictly from the URL), and SOCKS 5 (`ALL_PROXY=socks5h://...`) on any `TcpListener`, `UnixListener`, or Linux `vsock::VsockListener`.
+- **O(1) rules, custom policy, auth, and dialing:** evaluate validated `allow`/`deny` rules (names, `*.domain`, IPs, IPv4/IPv6 CIDRs, `*`, single ports or inclusive ranges `8000-8999`) with `deny`-overrides-`allow`, plug in a `Policy` (with post-DNS `check_resolved` and per-connection `Overrides`), authenticate clients via `Authenticator` (HTTP `407` Basic and SOCKS 5 RFC 1929), or supply a custom `Dialer` returning any `wire::Stream`.
+- **Post-DNS SSRF / local-address protection:** reach loopback and private addresses only when explicitly permitted by an IP or CIDR `allow` rule (or `Policy::check_resolved`) — never via `*` — and connect directly to the checked resolved IP.
+- **Upstream proxy chaining & lifecycle controls:** forward allowed connections through upstream HTTP or SOCKS 5 (`socks5h://` / `socks5://`) proxies over TCP, Unix, or Linux `AF_VSOCK` with optional credentials; enforce `max_connections`, `request_limit`, `connect_limit`, `idle_limit`, `max_duration`, `max_bytes`, TCP `keepalive`, and outbound `source` IP; report structured lifecycle events (`Allowed`, `Refused`, `Ended`); and manage live rules, single-connection `close`, graceful `drain(timeout)`, and immediate `stop` from any thread via `Gate::handle()`.
+- **Non-goals:** never terminates TLS, never carries UDP or non-proxy protocols, never supports SOCKS 4 / `BIND` / `UDP ASSOCIATE`, and never assumes anything about its caller.
+
+## Platform Support
+
+| Capability | Linux | macOS |
+| --- | --- | --- |
+| Event loop & byte copy (via `wire`) | `epoll(7)` + `splice(2)` zero-copy | `kqueue(2)` + shared 64 KiB buffer |
+| CLI signals & drain wakeups | `signalfd(2)` + `eventfd(2)` | Async-signal-safe `sigaction` + self-pipe |
+| `TCP` / `Unix` listeners & upstreams, HTTP, SOCKS 5, `gate` CLI | Supported | Supported |
+| `AF_VSOCK` (`gate::vsock`, `vsock://`, `+vsock://`) | Supported (`#[cfg(target_os = "linux")]`) | Not available (Linux kernel feature) |
+
+## Cargo Features
+
+| Feature | Default | Purpose |
+| --- | --- | --- |
+| *(default)* | On | Library only, depending solely on `x-tangent-lab-wire` |
+| `serde` | Off | Serialize and deserialize `Proxy`, `Rule`, `Destination`, `Upstream`, `Report`, `Event`, `Refusal`, and `EndReason` |
+| `command` | Off | `gate` CLI binary powered by `x-tangent-lab-clic` (zero `serde`), with TOML/JSON config layering, `GATE_*` env vars, `SIGHUP` reload, `--control` Unix socket, and text/NDJSON output |
+
+## The Command
+
+```bash
+gate -c gate.toml
+gate -c gate.toml --proxy.idle-limit 5m --format json -d 5s
+gate -l 127.0.0.1:3128 -a '["example.com:443"]'
+gate --control /run/gate.ctl -l ./proxy.sock mode=0660
+```
+
+See [`docs/reference/cli-and-control.md`](https://github.com/x-tangent-lab/gate/blob/main/docs/reference/cli-and-control.md) or run `gate --help` for the complete flag list, `[proxy]` schema, `SIGHUP` reload rules, and `--control` protocol.
+
+## Documentation
+
+- **Documentation index & guide:** [`docs/README.md`](https://github.com/x-tangent-lab/gate/blob/main/docs/README.md), [`docs/guide.md`](https://github.com/x-tangent-lab/gate/blob/main/docs/guide.md)
+- **Normative specification & ADRs:** [`docs/spec.md`](https://github.com/x-tangent-lab/gate/blob/main/docs/spec.md), [`docs/adr/`](https://github.com/x-tangent-lab/gate/blob/main/docs/adr)
+- **CLI & control-socket reference:** [`docs/reference/cli-and-control.md`](https://github.com/x-tangent-lab/gate/blob/main/docs/reference/cli-and-control.md)
+- **Agent-readable documentation:** [`llms.txt`](https://github.com/x-tangent-lab/gate/blob/main/llms.txt) and [`llms-full.txt`](https://github.com/x-tangent-lab/gate/blob/main/llms-full.txt)
+- **Changelog & security:** [`CHANGELOG.md`](https://github.com/x-tangent-lab/gate/blob/main/CHANGELOG.md), [`SECURITY.md`](https://github.com/x-tangent-lab/gate/blob/main/SECURITY.md)
+
+## Contributing & License
+
+`gate` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](https://github.com/x-tangent-lab/gate/blob/main/CONTRIBUTING.md)). Dual-licensed under [`MIT`](https://github.com/x-tangent-lab/gate/blob/main/LICENSE-MIT) or [`Apache-2.0`](https://github.com/x-tangent-lab/gate/blob/main/LICENSE-APACHE).

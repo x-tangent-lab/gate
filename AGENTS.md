@@ -6,11 +6,11 @@ These are the owner's rules. They come before any preference of yours.
 
 - Every piece of logic, every definition and every statement in a document lives in exactly one place: the right one. Never duplicate. When something is needed twice, it moves to a shared place, or one side depends on the other.
 - No dead code: no prototypes, reference copies, commented-out code or unused paths.
-- The spec of the crate is `SPEC.md`: what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
+- The spec of the crate is `docs/spec.md` (with architecture decision records in `docs/adr/`): what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
 
 ## A library and a command, with a scope
 
-- The repository holds one crate with a stated scope: an independent library, and the command `gate`. It holds no logic that belongs to another scope.
+- The repository uses a virtual Cargo workspace under `crates/` (`crates/gate/` -> `x-tangent-lab-gate`, library name `gate`, optional binary `gate` behind `--features command`, optional serialization behind `--features serde`). It holds no logic that belongs to another scope.
 - The command does the job from configuration files, environment variables, and CLI arguments via `clic`, holding what the library is given under the same names. It builds strictly on the library's public API and adds no proxy capability the library lacks; CLI and daemon lifecycle (`SIGHUP` reload, `--control`, Unix socket file handling, stdout formatting) belong to the command.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
@@ -26,7 +26,7 @@ These are the owner's rules. They come before any preference of yours.
 ## The owner stays in the loop
 
 - Do not add a feature or a solution the owner did not ask for. Propose it and wait.
-- The library is stable. Change nothing in it without the owner's yes: not to fix a bug, not to add a feature. Say what is wrong or missing and what the change would be, and wait.
+- Change nothing in the library without the owner's yes: not to fix a bug, not to add a feature. Say what is wrong or missing and what the change would be, and wait.
 - Before building, say what you will build and where its files go, so the owner can correct you. The owner must be able to understand how each thing works and where it lives.
 - Present an interface to the owner as bullet points of what it can do, not as code.
 
