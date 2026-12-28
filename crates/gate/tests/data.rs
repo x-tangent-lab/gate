@@ -171,23 +171,34 @@ fn what_is_written_as_data_is_read_back_the_same() {
 
     let reports: Vec<Report> = rx.try_iter().collect();
     assert_eq!(reports.len(), 3);
-    assert!(matches!(
-        again(&reports[0]).event,
-        Event::Refused(Refusal::NotListed)
-    ));
-    assert!(matches!(
-        again(&reports[1]).event,
-        Event::Allowed {
-            resolved: Some(_),
-            ..
-        }
-    ));
-    assert!(matches!(
-        again(&reports[2]).event,
-        Event::Ended {
-            received: 2,
-            reason: EndReason::Eof,
-            ..
-        }
-    ));
+    // Reports from separate connections can arrive in any order; verify each
+    // expected event round-trips cleanly.
+    let round_tripped: Vec<Report> = reports.iter().map(again).collect();
+    assert!(
+        round_tripped
+            .iter()
+            .any(|r| matches!(r.event, Event::Refused(Refusal::NotListed))),
+        "{round_tripped:?}"
+    );
+    assert!(
+        round_tripped.iter().any(|r| matches!(
+            r.event,
+            Event::Allowed {
+                resolved: Some(_),
+                ..
+            }
+        )),
+        "{round_tripped:?}"
+    );
+    assert!(
+        round_tripped.iter().any(|r| matches!(
+            r.event,
+            Event::Ended {
+                received: 2,
+                reason: EndReason::Eof,
+                ..
+            }
+        )),
+        "{round_tripped:?}"
+    );
 }
