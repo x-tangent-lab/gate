@@ -5,7 +5,6 @@
 //! rule reloads and `Handle::close` under continuous fire, and Linux
 //! `AF_VSOCK` loopback when available.
 
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -16,8 +15,12 @@ use std::time::{Duration, Instant};
 
 use gate::{
     Decision, Destination, DialContext, Dialed, Dialer, DirectDialer, Policy, Proxy, Refusal,
-    Request, Rule, Server, ServerEvent, Upstream, UpstreamScheme, vsock,
+    Request, Rule, Server, ServerEvent,
 };
+#[cfg(target_os = "linux")]
+use gate::{Upstream, UpstreamScheme, vsock};
+
+mod support;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -26,17 +29,11 @@ const PATIENCE: Duration = Duration::from_secs(10);
 static PROCESS_LOCK: RwLock<()> = RwLock::new(());
 
 fn open_fds() -> usize {
-    fs::read_dir("/proc/self/fd").unwrap().count()
+    support::open_fds()
 }
 
 fn thread_count() -> usize {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            return rest.trim().parse().unwrap();
-        }
-    }
-    panic!("Threads line missing from /proc/self/status");
+    support::thread_count(None)
 }
 
 /// Sets `SO_LINGER(on=1, linger=0)` so dropping the socket sends an immediate
@@ -164,6 +161,7 @@ fn open_socks5_tunnel(proxy: SocketAddr, dst: SocketAddr) -> TcpStream {
 #[test]
 fn o1_threads_under_high_fanout_and_zero_fd_leaks() {
     let _exclusive = PROCESS_LOCK.write().unwrap();
+    let _ = support::raise_nofile_limit(4_096);
     let baseline_fds = open_fds();
     let baseline_threads = thread_count();
 
@@ -473,6 +471,7 @@ fn adversarial_http_and_socks_corpus_and_fragmented_reads() {
 /// `max_connections`, and emit `ServerEvent::DecisionPanicked` for hook panics.
 #[test]
 fn panicking_hooks_never_leak_slots_or_hang() {
+    support::silence_expected_panics();
     let _shared = PROCESS_LOCK.read().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let (backend, srv) = single_thread_tcp_echo(Arc::clone(&stop));
@@ -481,14 +480,17 @@ fn panicking_hooks_never_leak_slots_or_hang() {
     impl Policy for ChaosPolicy {
         fn decide(&self, req: &Request<'_>) -> Decision {
             if req.destination.host() == "panic-decide.test" {
-                panic!("boom in Policy::decide");
+                panic!("{}boom in Policy::decide", support::EXPECTED_PANIC_PREFIX);
             }
             Decision::Defer
         }
 
         fn check_resolved(&self, req: &Request<'_>, _ip: IpAddr) -> Option<bool> {
             if req.destination.host() == "localhost" {
-                panic!("boom in Policy::check_resolved");
+                panic!(
+                    "{}boom in Policy::check_resolved",
+                    support::EXPECTED_PANIC_PREFIX
+                );
             }
             None
         }
@@ -498,7 +500,7 @@ fn panicking_hooks_never_leak_slots_or_hang() {
     impl Dialer for ChaosDialer {
         fn dial(&self, ctx: &DialContext<'_>) -> Result<Dialed, Refusal> {
             if ctx.request.destination.host() == "panic-dial.test" {
-                panic!("boom in Dialer::dial");
+                panic!("{}boom in Dialer::dial", support::EXPECTED_PANIC_PREFIX);
             }
             DirectDialer.dial(ctx)
         }
@@ -521,13 +523,13 @@ fn panicking_hooks_never_leak_slots_or_hang() {
     )
     .authenticator_fn(|u, p| {
         if u == "panic-auth" {
-            panic!("boom in Authenticator");
+            panic!("{}boom in Authenticator", support::EXPECTED_PANIC_PREFIX);
         }
         (u == "ok" && p == "ok").then(|| u.to_owned())
     })
     .policy(ChaosPolicy)
     .dialer(ChaosDialer)
-    .on_report(|_| panic!("boom in on_report"))
+    .on_report(|_| panic!("{}boom in on_report", support::EXPECTED_PANIC_PREFIX))
     .on_server_event(move |ev| {
         if matches!(ev, ServerEvent::DecisionPanicked { .. }) {
             panicked_ev.fetch_add(1, Ordering::Relaxed);
@@ -689,6 +691,7 @@ fn concurrent_rule_reloads_handle_close_and_drop_drain_under_fire() {
 /// Tests `VsockListener` and `+vsock://` upstream proxies over Linux
 /// `AF_VSOCK` loopback (`CID_LOCAL`) when supported by the host kernel.
 /// Fails when `REQUIRE_VSOCK` is set and loopback vsock is unavailable.
+#[cfg(target_os = "linux")]
 #[test]
 fn vsock_loopback_listener_and_upstream_if_available() {
     let _shared = PROCESS_LOCK.read().unwrap();

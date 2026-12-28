@@ -4,7 +4,6 @@
 //! Run with:
 //! `cargo test --release --all-features --test bench -- --ignored --nocapture --test-threads=1`
 
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::FromRawFd;
@@ -15,34 +14,21 @@ use std::time::{Duration, Instant};
 
 use gate::{Destination, Proxy, Rule, RuleSet, Server, Verdict};
 
-fn rss_kib(pid: &str) -> u64 {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
-}
-
-fn threads_of(pid: &str) -> usize {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            return rest.trim().parse().unwrap_or(0);
-        }
-    }
-    0
-}
+mod support;
 
 fn bind_reuseport_v4(port: u16) -> TcpListener {
-    // SAFETY: standard Linux IPv4 socket/setsockopt/bind/listen setup.
+    // SAFETY: standard POSIX IPv4 socket/setsockopt/bind/listen setup.
     unsafe {
+        #[cfg(target_os = "linux")]
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        #[cfg(not(target_os = "linux"))]
+        let fd = {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd >= 0 {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            fd
+        };
         assert!(fd >= 0);
         let one: libc::c_int = 1;
         assert_eq!(
@@ -65,13 +51,15 @@ fn bind_reuseport_v4(port: u16) -> TcpListener {
             ),
             0
         );
-        let sa = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: port.to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
-            },
-            sin_zero: [0; 8],
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(target_os = "macos")]
+        {
+            sa.sin_len = size_of::<libc::sockaddr_in>() as u8;
+        }
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = port.to_be();
+        sa.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
         };
         assert_eq!(
             libc::bind(
@@ -344,39 +332,20 @@ fn bench_handshake_and_ruleset_latency() {
     srv.join().unwrap();
 }
 
-fn raise_nofile_limit(desired: u64) -> u64 {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `getrlimit` writes into `lim`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return 1024;
-    }
-    let target = desired.min(lim.rlim_max);
-    if target > lim.rlim_cur {
-        lim.rlim_cur = target;
-        // SAFETY: `setrlimit` reads `lim` with `rlim_cur <= rlim_max`.
-        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
-        let _ = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
-    }
-    lim.rlim_cur
-}
-
 /// Holds up to 500 concurrent HTTP + SOCKS 5 tunnels (bounded by process
 /// `RLIMIT_NOFILE`) and reports thread and RSS footprint.
 #[test]
 #[ignore]
 fn bench_high_fanout_footprint() {
-    let nofile = raise_nofile_limit(8_192);
+    let nofile = support::raise_nofile_limit(8_192);
     // Each tunnel in one process uses 4 fds (client, proxy-in, proxy-out, backend).
     let avail = nofile.saturating_sub(128) as usize;
     let total = 500usize.min(avail / 4);
     let http_n = total / 2;
     let socks_n = total - http_n;
 
-    let rss_before = rss_kib("self");
-    let threads_before = threads_of("self");
+    let rss_before = support::rss_kib(None);
+    let threads_before = support::thread_count(None);
 
     let stop = Arc::new(AtomicBool::new(false));
     let backend = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -433,8 +402,8 @@ fn bench_high_fanout_footprint() {
         clients.push(c);
     }
 
-    let rss_peak = rss_kib("self");
-    let threads_peak = threads_of("self");
+    let rss_peak = support::rss_kib(None);
+    let threads_peak = support::thread_count(None);
     let rss_delta = rss_peak.saturating_sub(rss_before);
     println!(
         "[bench] High fan-out ({http_n} HTTP + {socks_n} SOCKS 5 = {total} open): +{} threads, +{} KiB RSS (~{:.1} KiB/conn)",
@@ -504,9 +473,9 @@ fn bench_cli_e2e_throughput() {
     stream_bulk(client, bytes, &chunk);
     let elapsed = started.elapsed();
 
-    let pid = child.id().to_string();
-    let rss = rss_kib(&pid);
-    let threads = threads_of(&pid);
+    let pid = child.id();
+    let rss = support::rss_kib(Some(pid));
+    let threads = support::thread_count(Some(pid));
     let gib_s = (bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed.as_secs_f64();
     println!(
         "[bench] gate CLI E2E (-q, -w 4): 512 MiB in {:.3}s => {:.2} GiB/s | gate RSS={} KiB, threads={}",

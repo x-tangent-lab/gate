@@ -68,7 +68,7 @@ step test-unit [crate] (clippy):
 step test-doc [lib, ./README.md] (clippy):
   $ cargo test --workspace --locked --doc
 
-step test-suite [lib, ./crates/gate/tests/{{suite}}.rs] (clippy):
+step test-suite [lib, ./crates/gate/tests/{{suite}}.rs, ./crates/gate/tests/support/**] (clippy):
   matrix:
     axes:
       suite = [gate, stress]
@@ -77,7 +77,12 @@ step test-suite [lib, ./crates/gate/tests/{{suite}}.rs] (clippy):
 step test-data [lib, ./crates/gate/tests/data.rs] (clippy):
   $ cargo test --workspace --locked --features serde --test data
 
-step test-command [crate, ./crates/gate/tests/command.rs, ./crates/gate/tests/trial/**] (clippy):
+step test-command [
+  crate,
+  ./crates/gate/tests/command.rs,
+  ./crates/gate/tests/trial/**,
+  ./crates/gate/tests/support/**,
+] (clippy):
   $ cargo test --workspace --locked --features command --test command
 
 step test-musl [crate, ./crates/gate/tests/**] (clippy):

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use trial::Trial;
 
+mod support;
 mod trial;
 
 /// Longer than anything here takes, so that a failure is not a hang.
@@ -209,6 +210,14 @@ fn invalid_configurations_serve_nothing_and_report_errors() {
             2,
             "unknown option",
         ),
+        #[cfg(not(target_os = "linux"))]
+        (
+            "vsock-on-non-linux",
+            file("listen = \"vsock://1:1080\"", list),
+            &[],
+            1,
+            "only supported on Linux",
+        ),
     ] {
         let (_path, gate) = start_with_file(name, &text, extra);
         assert_eq!(gate.line(), None, "{name}");
@@ -351,8 +360,8 @@ fn sigterm_with_drain_flushes_active_connection_and_exits_cleanly() {
 #[test]
 fn control_socket_mutates_rules_reports_stats_and_drains() {
     let destination = hello_server();
-    let ctl = tmp_path("ctl.sock");
-    let _ = fs::remove_file(&ctl);
+    let dir = support::SocketDir::new("cmd", "ctl");
+    let ctl = dir.join("ctl.sock");
     let mut cmd = gate_cmd();
     cmd.args([
         "--control",
@@ -425,8 +434,8 @@ fn control_socket_mutates_rules_reports_stats_and_drains() {
 #[test]
 fn unix_listener_applies_mode_reloads_mode_and_cleans_up_socket() {
     let destination = hello_server();
-    let sock = tmp_path("listen.sock");
-    let _ = fs::remove_file(&sock);
+    let dir = support::SocketDir::new("cmd", "unix");
+    let sock = dir.join("listen.sock");
     let make_toml = |mode: &str| {
         format!(
             "listen = \"{}\"\nmode = \"{mode}\"\n[proxy]\nallow = [\"{destination}\"]\n",
@@ -558,8 +567,8 @@ fn control_close_multiplexes_around_stalled_client_and_double_sigterm_escalates_
         }
     });
 
-    let ctl = tmp_path("ctl-multi.sock");
-    let _ = fs::remove_file(&ctl);
+    let dir = support::SocketDir::new("cmd", "multi");
+    let ctl = dir.join("ctl.sock");
     let mut cmd = gate_cmd();
     cmd.args([
         "--format",
@@ -636,8 +645,8 @@ fn stalled_stdout_pipe_does_not_block_proxy_or_clean_shutdown() {
     use std::process::Stdio;
 
     let destination = hello_server();
-    let ctl = tmp_path("ctl-stalled.sock");
-    let _ = fs::remove_file(&ctl);
+    let dir = support::SocketDir::new("cmd", "stalled");
+    let ctl = dir.join("ctl.sock");
     let mut child = gate_cmd()
         .args([
             "--control",
