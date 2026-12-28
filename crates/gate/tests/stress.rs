@@ -688,17 +688,25 @@ fn concurrent_rule_reloads_handle_close_and_drop_drain_under_fire() {
 
 /// Tests `VsockListener` and `+vsock://` upstream proxies over Linux
 /// `AF_VSOCK` loopback (`CID_LOCAL`) when supported by the host kernel.
+/// Fails when `REQUIRE_VSOCK` is set and loopback vsock is unavailable.
 #[test]
 fn vsock_loopback_listener_and_upstream_if_available() {
     let _shared = PROCESS_LOCK.read().unwrap();
+    let require_vsock = std::env::var_os("REQUIRE_VSOCK").is_some();
     let outer_listener =
         match vsock::VsockListener::bind(vsock::Addr::new(vsock::CID_LOCAL, vsock::PORT_ANY)) {
             Ok(l) => l,
+            Err(err) if require_vsock => {
+                panic!("vsock_loopback is required when REQUIRE_VSOCK is set: {err}");
+            }
             Err(_) => return,
         };
     let outer_addr = outer_listener.local_addr().unwrap();
     // Verify loopback dial actually works (kernel may allow bind without `vsock_loopback`).
-    if vsock::VsockStream::connect_timeout(outer_addr, Duration::from_millis(200)).is_err() {
+    if let Err(err) = vsock::VsockStream::connect_timeout(outer_addr, Duration::from_millis(200)) {
+        if require_vsock {
+            panic!("vsock_loopback is required when REQUIRE_VSOCK is set: {err}");
+        }
         return;
     }
 

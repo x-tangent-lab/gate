@@ -6,6 +6,7 @@
 //! escalation) on `SIGINT` or `SIGTERM`.
 
 mod control;
+mod duration;
 mod output;
 
 use std::env;
@@ -141,10 +142,10 @@ clic::impl_value_from_str!(UpstreamArg, "upstream");
 struct Span(Duration);
 
 impl FromStr for Span {
-    type Err = humantime::DurationError;
+    type Err = String;
 
     fn from_str(text: &str) -> Result<Span, Self::Err> {
-        humantime::parse_duration(text).map(Span)
+        crate::duration::parse(text).map(Span)
     }
 }
 
@@ -314,7 +315,7 @@ impl Running {
             ParseOptions::default(),
         ) {
             Ok(Outcome::Run(parsed)) => parsed,
-            Ok(Outcome::Exit { .. }) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(error) => return Err(error.to_string()),
         };
         let checked = validate(parsed.value)?;
@@ -426,11 +427,12 @@ fn main() -> ExitCode {
         ParseOptions::default(),
     ) {
         Ok(Outcome::Run(parsed)) => parsed,
-        Ok(Outcome::Exit { stdout, code }) => {
+        Ok(Outcome::Exit { stdout, code, .. }) => {
             let _ = io::stdout().write_all(stdout.as_bytes());
             let _ = io::stdout().flush();
             return ExitCode::from(code);
         }
+        Ok(_) => return ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("gate: {error}");
             return ExitCode::from(error.exit_code());

@@ -14,9 +14,9 @@ pub(crate) fn error<S: Serializer>(error: &io::Error, data: S) -> Result<S::Ok, 
 
 #[derive(Serialize)]
 struct KeepaliveRepr {
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration::serde_duration")]
     idle: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration::serde_duration")]
     interval: Duration,
     count: u32,
 }

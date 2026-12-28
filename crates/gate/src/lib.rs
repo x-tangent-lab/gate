@@ -1,6 +1,12 @@
 #![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("gate currently only supports Linux");
 
 mod allow;
+#[cfg(feature = "serde")]
+mod duration;
 mod http;
 mod proxy;
 #[cfg(feature = "serde")]
@@ -179,7 +185,12 @@ pub enum Target {
     /// A single canonical IP address, e.g. `192.0.2.7` or `2001:db8::7`.
     Ip(IpAddr),
     /// An IPv4 or IPv6 CIDR subnet, e.g. `10.0.0.0/8` or `fc00::/7`.
-    Cidr { network: IpAddr, prefix: u8 },
+    Cidr {
+        /// Canonical network address with host bits masked to zero.
+        network: IpAddr,
+        /// Subnet prefix length (`0..=32` for IPv4, `0..=128` for IPv6).
+        prefix: u8,
+    },
 }
 
 /// A validated entry in a [`Proxy`]'s `allow` or `deny` list.
@@ -615,6 +626,8 @@ pub enum Decision {
 /// [`Request::identity`] and [`Report::identity`]), or `None` to refuse with
 /// [`Refusal::AuthRequired`].
 pub trait Authenticator: Send + Sync + 'static {
+    /// Verifies `username` and `password`, returning `Some(identity)` to
+    /// accept the client or `None` to refuse with [`Refusal::AuthRequired`].
     fn authenticate(&self, username: &str, password: &str) -> Option<String>;
 }
 
@@ -785,6 +798,8 @@ impl fmt::Debug for DialContext<'_> {
 /// post-DNS `deny` and local-address enforcement, or connects through any
 /// configured TCP, Unix, or `AF_VSOCK` [`Upstream`] proxy.
 pub trait Dialer: Send + Sync + 'static {
+    /// Establishes an outbound connection for `context`, returning the dialed
+    /// stream and optional metadata, or a [`Refusal`] when dialing fails.
     fn dial(&self, context: &DialContext<'_>) -> Result<Dialed, Refusal>;
 }
 
@@ -824,12 +839,12 @@ pub struct Proxy {
     #[cfg_attr(feature = "serde", serde(default))]
     pub deny: Vec<Rule>,
     /// How long a client may take to send its request.
-    #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
+    #[cfg_attr(feature = "serde", serde(with = "duration::serde_duration"))]
     #[cfg_attr(feature = "serde", serde(default = "read::request_limit"))]
     pub request_limit: Duration,
     /// How long each address of a destination may take to accept the
     /// connection.
-    #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
+    #[cfg_attr(feature = "serde", serde(with = "duration::serde_duration"))]
     #[cfg_attr(feature = "serde", serde(default = "read::connect_limit"))]
     pub connect_limit: Duration,
     /// How many connections it serves at the same time. A client that comes
@@ -839,11 +854,17 @@ pub struct Proxy {
     /// How long a connection that was let through may be quiet, both ways
     /// together, before it ends. `None` lets it be quiet for as long as it
     /// likes.
-    #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "duration::serde_opt_duration")
+    )]
     pub idle_limit: Option<Duration>,
     /// Hard lifetime limit for a joined connection even while bytes continue
     /// to flow. `None` sets no lifetime ceiling.
-    #[cfg_attr(feature = "serde", serde(default, with = "humantime_serde"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "duration::serde_opt_duration")
+    )]
     pub max_duration: Option<Duration>,
     /// Maximum cumulative bytes carried across both directions for a single
     /// joined connection. `None` sets no byte cap.
@@ -983,6 +1004,7 @@ pub struct Report {
     /// The destination the connection asked for, or `None` when its request
     /// could not be read.
     pub destination: Option<Destination>,
+    /// Lifecycle outcome reported for this connection.
     pub event: Event,
 }
 
@@ -1010,7 +1032,7 @@ pub enum Event {
         /// From the destination to the client.
         received: u64,
         /// Elapsed time from when the connection was allowed until it ended.
-        #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
+        #[cfg_attr(feature = "serde", serde(with = "duration::serde_duration"))]
         duration: Duration,
         /// Why the connection ended.
         #[cfg_attr(

@@ -402,8 +402,16 @@ fn control_socket_mutates_rules_reports_stats_and_drains() {
     let resp = ask(proxy, &format!("CONNECT {destination} HTTP/1.1\r\n\r\n"));
     assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
 
-    let stats = control_cmd(&ctl, "stats");
-    assert_eq!(stats.len(), 1);
+    // Wait briefly for the refused worker to finish decrementing `active`.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let stats = loop {
+        let stats = control_cmd(&ctl, "stats");
+        assert_eq!(stats.len(), 1);
+        if stats[0].starts_with("ok active=0 ") || std::time::Instant::now() >= deadline {
+            break stats;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     assert!(
         stats[0].starts_with("ok active=0 accepted=5 joined=4 sent=0 received=20"),
         "{stats:?}"
