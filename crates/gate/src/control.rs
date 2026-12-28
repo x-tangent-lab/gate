@@ -391,7 +391,7 @@ fn handle_drain(args: &[String]) -> (String, Action) {
         return ("err usage: drain [<duration>]\n".into(), Action::Continue);
     }
     let timeout = match args.first() {
-        Some(text) => match humantime::parse_duration(text) {
+        Some(text) => match crate::duration::parse(text) {
             Ok(dur) => Some(dur),
             Err(err) => {
                 return (

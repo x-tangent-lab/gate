@@ -1,0 +1,60 @@
+[package]
+name = "x-tangent-lab-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-gate"
+readme = "README.md"
+keywords = ["proxy", "http", "socks5", "network", "security"]
+categories = ["network-programming", "command-line-utilities"]
+description = "Connect each connection accepted on a socket to its destination, or refuse it."
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "gate"
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+default = []
+# A proxy, its rules, and the reports of a gate can be read from data and
+# written as data via `serde`.
+serde = ["dep:serde"]
+# The `gate` command, configured via `clic` (zero `serde` required).
+command = ["dep:clic", "dep:libc", "dep:rustix"]
+
+[[bin]]
+name = "gate"
+path = "src/main.rs"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "command"
+required-features = ["command"]
+
+[[test]]
+name = "data"
+required-features = ["serde"]
+
+[dependencies]
+clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
+libc = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["event"], optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+wire = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }
+serde_json = { workspace = true }

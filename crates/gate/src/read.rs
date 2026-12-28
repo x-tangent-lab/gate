@@ -33,9 +33,9 @@ pub(crate) fn error<'de, D: Deserializer<'de>>(data: D) -> Result<io::Error, D::
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeepaliveRepr {
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration::serde_duration")]
     idle: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "crate::duration::serde_duration")]
     interval: Duration,
     count: u32,
 }
@@ -43,7 +43,7 @@ struct KeepaliveRepr {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum KeepaliveInput {
-    Idle(#[serde(with = "humantime_serde")] Duration),
+    Idle(#[serde(with = "crate::duration::serde_duration")] Duration),
     Full(KeepaliveRepr),
 }
 
