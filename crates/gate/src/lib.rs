@@ -492,7 +492,9 @@ impl Upstream {
     pub fn destination(&self) -> Option<&Destination> {
         match &self.target {
             UpstreamTarget::Tcp(dst) => Some(dst),
-            UpstreamTarget::Unix(_) | UpstreamTarget::Vsock(_) => None,
+            UpstreamTarget::Unix(_) => None,
+            #[cfg(target_os = "linux")]
+            UpstreamTarget::Vsock(_) => None,
         }
     }
 
